@@ -14,10 +14,19 @@ import {
   type DocumentData,
   type Unsubscribe,
 } from 'firebase/firestore';
-import type { User } from 'firebase/auth';
 import {
+  createUserWithEmailAndPassword,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  signOut,
+  updateProfile,
+  type User,
+} from 'firebase/auth';
+import {
+  auth,
   BOOTSTRAPPED_ADMIN_EMAIL,
   db,
+  getProvisioningAuth,
   handleFirestoreError,
   OperationType,
 } from './firebase';
@@ -25,24 +34,31 @@ import {
   CATEGORY_SEEDS,
   MONTHS_12,
   RAW_OFFICIAL_CATALOG,
-  RECIPE_SEEDS,
-  TRANSACTION_SEEDS,
   buildHistoricalSeries,
 } from './seedData';
+import {
+  OFFICIAL_MENU_PRODUCTS,
+  inferLegacyProductCategory,
+} from './menuCatalog';
+import {
+  OFFICIAL_TECHNICAL_SHEETS,
+  type OfficialTechnicalSheetSeed,
+} from './technicalSheetsCatalog';
 import { sha256HexBrowser, timestampToIso } from './api';
 import type {
   AuditLogRow,
+  AuthMethod,
   AuthUser,
   BackupHistoryRow,
   CategoryRow,
   FsIngredientDoc,
   FsProductDoc,
   FsRecipeDoc,
-  FsWorkspaceMeta,
-  PriceAlertRow,
-  TransactionRow,
+  FsRecipeItem,
+  StoreCollections,
+  StoreDoc,
+  StoreType,
   UserRole,
-  WorkspaceCollections,
 } from '../types';
 import type { ParsedImportIngredient, ParsedImportProduct } from './googleWorkspace';
 
@@ -59,16 +75,42 @@ function makeDocId(prefix: string): string {
 }
 
 function sanitizeId(raw: string, fallbackPrefix: string): string {
-  const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 100);
+  const cleaned = raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_|_$/g, '')
+    .slice(0, 80);
   return cleaned.length > 0 ? cleaned : makeDocId(fallbackPrefix);
 }
 
-function previousYearMonth(ym: string): string {
-  const [yStr, mStr] = ym.split('-');
-  const y = Number(yStr);
-  const m = Number(mStr);
-  if (m <= 1) return `${y - 1}-12`;
-  return `${y}-${String(m - 1).padStart(2, '0')}`;
+function capMonthMap(map: Record<string, number>, maxKeys = 36): Record<string, number> {
+  const entries = Object.entries(map)
+    .filter(([k, v]) => /^\d{4}-\d{2}$/.test(k) && typeof v === 'number' && Number.isFinite(v) && v > 0)
+    .sort(([a], [b]) => a.localeCompare(b));
+  const sliced = entries.length > maxKeys ? entries.slice(entries.length - maxKeys) : entries;
+  const out: Record<string, number> = {};
+  for (const [k, v] of sliced) {
+    out[k] = Number(v);
+  }
+  return out;
+}
+
+function getSessionEmail(fallback: string): string {
+  return (auth.currentUser?.email || fallback || '').trim();
+}
+
+function ensureMemberIds(store: StoreDoc, currentUid?: string): string[] {
+  const set = new Set<string>([store.ownerId, ...(store.memberIds || [])]);
+  if (currentUid) set.add(currentUid);
+  return Array.from(set).filter(Boolean).slice(0, 50);
+}
+
+function normalizeRole(raw: unknown, isBootstrapped: boolean): UserRole {
+  if (isBootstrapped) return 'admin_master';
+  if (raw === 'admin_master' || raw === 'admin' || raw === 'franqueado') return raw;
+  return 'franqueado';
 }
 
 async function commitChunkedOps(ops: BatchOp[], opType: OperationType, labelPath: string): Promise<void> {
@@ -94,173 +136,75 @@ async function commitChunkedOps(ops: BatchOp[], opType: OperationType, labelPath
   }
 }
 
-export async function ensureUserProfileAndSeed(firebaseUser: User): Promise<{
-  profile: AuthUser;
-  meta: FsWorkspaceMeta | null;
-  justSeeded: boolean;
-}> {
-  const uid = firebaseUser.uid;
-  const email = (firebaseUser.email || '').trim().toLowerCase();
-  const displayName = (firebaseUser.displayName || email.split('@')[0] || 'Usuário').slice(0, 120);
-  const isBootstrapped = email === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
-
-  let profile: AuthUser;
-  try {
-    const userRef = doc(db, 'users', uid);
-    const userSnap = await getDoc(userRef);
-
-    let isAdminMarker = isBootstrapped;
-    if (!isAdminMarker) {
-      try {
-        const adminSnap = await getDoc(doc(db, 'admins', uid));
-        isAdminMarker = adminSnap.exists();
-      } catch {
-        isAdminMarker = false;
-      }
-    }
-
-    if (!userSnap.exists()) {
-      const role: UserRole = isAdminMarker ? 'admin' : 'funcionario';
-      const newProfile = {
-        uid,
-        name: displayName,
-        email,
-        role,
-        active: true,
-        workspaceOwnerId: isBootstrapped ? uid : '',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      };
-      await setDoc(userRef, newProfile);
-      profile = {
-        uid,
-        name: displayName,
-        email,
-        role,
-        active: true,
-        workspaceOwnerId: isBootstrapped ? uid : '',
-        photoURL: firebaseUser.photoURL,
-        createdAt: new Date().toISOString(),
-      };
-    } else {
-      const d = userSnap.data();
-      profile = {
-        uid: d.uid || uid,
-        name: d.name || displayName,
-        email: d.email || email,
-        role: isBootstrapped ? 'admin' : (d.role === 'admin' ? 'admin' : 'funcionario'),
-        active: d.active !== false,
-        workspaceOwnerId: d.workspaceOwnerId || '',
-        photoURL: firebaseUser.photoURL,
-        createdAt: timestampToIso(d.createdAt),
-      };
-    }
-
-    // Ensure bootstrapped admin marker doc exists
-    if (isBootstrapped) {
-      const adminRef = doc(db, 'admins', uid);
-      const adminSnap = await getDoc(adminRef);
-      if (!adminSnap.exists()) {
-        await setDoc(adminRef, {
-          uid,
-          email,
-          grantedBy: uid,
-          createdAt: serverTimestamp(),
-        });
-      }
-    }
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, `users/${uid}`);
-  }
-
-  // Fetch or bootstrap workspaceMeta/default
-  let meta: FsWorkspaceMeta | null = null;
-  let justSeeded = false;
-
-  try {
-    const metaRef = doc(db, 'workspaceMeta', 'default');
-    let metaSnap = null;
-    try {
-      metaSnap = await getDoc(metaRef);
-    } catch {
-      // Non-member employee cannot read workspaceMeta/default until granted access
-      metaSnap = null;
-    }
-
-    if (metaSnap && metaSnap.exists()) {
-      const d = metaSnap.data();
-      meta = {
-        id: d.id || 'default',
-        seeded: Boolean(d.seeded),
-        ownerId: d.ownerId,
-        memberIds: Array.isArray(d.memberIds) ? d.memberIds : [d.ownerId],
-        retentionAuditDays: Number(d.retentionAuditDays || 365),
-        retentionAlertsDays: Number(d.retentionAlertsDays || 180),
-        retentionBackupsDays: Number(d.retentionBackupsDays || 180),
-        lastRetentionRunAt: d.lastRetentionRunAt ?? null,
-        createdAt: timestampToIso(d.createdAt),
-        updatedAt: timestampToIso(d.updatedAt),
-      };
-    } else if (profile.role === 'admin') {
-      await setDoc(metaRef, {
-        id: 'default',
-        seeded: false,
-        ownerId: uid,
-        memberIds: [uid],
-        retentionAuditDays: 365,
-        retentionAlertsDays: 180,
-        retentionBackupsDays: 180,
-        lastRetentionRunAt: null,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      meta = {
-        id: 'default',
-        seeded: false,
-        ownerId: uid,
-        memberIds: [uid],
-        retentionAuditDays: 365,
-        retentionAlertsDays: 180,
-        retentionBackupsDays: 180,
-        lastRetentionRunAt: null,
-      };
-    }
-
-    // Seed official 10 categories, 114 ingredients, 6 recipes/products, alerts, and transactions once
-    if (profile.role === 'admin' && meta && !meta.seeded) {
-      await seedOfficialWorkspace(uid, email, displayName, meta.ownerId, meta.memberIds);
-      await updateDoc(doc(db, 'workspaceMeta', 'default'), {
-        seeded: true,
-        updatedAt: serverTimestamp(),
-      });
-      meta = { ...meta, seeded: true };
-      justSeeded = true;
-    }
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, 'workspaceMeta/default');
-  }
-
-  return { profile, meta, justSeeded };
+interface IngredientLookupEntry {
+  id: string;
+  name: string;
+  unit: string;
+  baseCost: number | null;
 }
 
-async function seedOfficialWorkspace(
-  actorUid: string,
-  actorEmail: string,
-  actorName: string,
-  ownerId: string,
-  memberIds: string[],
-): Promise<void> {
+function resolveSheetItems(
+  sheet: OfficialTechnicalSheetSeed,
+  ingLookup: Map<string, IngredientLookupEntry>,
+): FsRecipeItem[] {
+  return sheet.items.map((it) => {
+    const found = it.linkedIngredientKey
+      ? ingLookup.get(
+          `${it.linkedIngredientKey[0].toLowerCase()}::${it.linkedIngredientKey[1].toLowerCase()}`,
+        ) || ingLookup.get(it.linkedIngredientKey[1].toLowerCase())
+      : undefined;
+
+    return {
+      ingredientId: found?.id || '',
+      ingredientName: it.ingredientName,
+      unit: it.unit,
+      quantity: it.quantity,
+      lossFactorPct: 0,
+      unitCostRef: it.unitCostRef,
+      refBasePrice: found?.baseCost && found.baseCost > 0 ? found.baseCost : null,
+    };
+  });
+}
+
+function sanitizeRecipeItems(items: FsRecipeItem[]): FsRecipeItem[] {
+  return items
+    .filter((it) => (it.ingredientName || '').trim().length > 0)
+    .slice(0, 30)
+    .map((it) => {
+      const clean: FsRecipeItem = {
+        ingredientId: (it.ingredientId || '').trim().slice(0, 80),
+        ingredientName: it.ingredientName.trim().slice(0, 120),
+        unit: (it.unit || 'g').trim().slice(0, 16),
+        quantity: Math.max(0, Number.isFinite(Number(it.quantity)) ? Number(it.quantity) : 0),
+        lossFactorPct: Math.min(95, Math.max(0, Number.isFinite(Number(it.lossFactorPct)) ? Number(it.lossFactorPct) : 0)),
+      };
+      if (it.unitCostRef !== undefined && it.unitCostRef !== null && Number.isFinite(Number(it.unitCostRef)) && Number(it.unitCostRef) >= 0) {
+        clean.unitCostRef = Number(Number(it.unitCostRef).toFixed(6));
+      } else {
+        clean.unitCostRef = null;
+      }
+      if (it.refBasePrice !== undefined && it.refBasePrice !== null && Number.isFinite(Number(it.refBasePrice)) && Number(it.refBasePrice) > 0) {
+        clean.refBasePrice = Number(Number(it.refBasePrice).toFixed(4));
+      } else {
+        clean.refBasePrice = null;
+      }
+      return clean;
+    });
+}
+
+function buildOfficialSeedOps(storeId: string, ownerId: string, memberIds: string[]): BatchOp[] {
   const ops: BatchOp[] = [];
-  const catByName = new Map<string, { id: string; sortOrder: number; threshold: number }>();
+  const catMap = new Map<string, { id: string; sortOrder: number; threshold: number }>();
 
   for (const c of CATEGORY_SEEDS) {
-    catByName.set(c.name, { id: c.id, sortOrder: c.sortOrder, threshold: c.alertThresholdPct });
+    catMap.set(c.name, { id: c.id, sortOrder: c.sortOrder, threshold: c.alertThresholdPct });
     ops.push({
       type: 'set',
-      path: 'categories',
+      path: `stores/${storeId}/categories`,
       id: c.id,
       data: {
         id: c.id,
+        storeId,
         name: c.name,
         description: c.description,
         alertThresholdPct: c.alertThresholdPct,
@@ -273,38 +217,36 @@ async function seedOfficialWorkspace(
     });
   }
 
-  const ingIdByKey = new Map<string, { id: string; unit: string; name: string }>();
-  const latestYm = MONTHS_12[MONTHS_12.length - 1];
-  const prevYm = MONTHS_12[MONTHS_12.length - 2];
+  const ingLookup = new Map<string, IngredientLookupEntry>();
 
-  for (let idx = 0; idx < RAW_OFFICIAL_CATALOG.length; idx++) {
-    const [catName, name, baseCost, unit, annualDrift, lastJump] = RAW_OFFICIAL_CATALOG[idx];
-    const cat = catByName.get(catName)!;
+  RAW_OFFICIAL_CATALOG.forEach(([catName, ingName, baseCost, unit, annualDrift, lastJump], idx) => {
+    const catInfo = catMap.get(catName) || { id: 'cat_01', sortOrder: 1, threshold: 5 };
     const ingId = `ing_${String(idx + 1).padStart(3, '0')}`;
-    const sku = `ING-${String(idx + 1).padStart(3, '0')}`;
-    const prices =
-      baseCost !== null && baseCost > 0
-        ? buildHistoricalSeries(baseCost, annualDrift, lastJump, idx)
-        : {};
+    const sku = `INS-${String(idx + 1).padStart(3, '0')}`;
+    const validBase = baseCost !== null && baseCost > 0 ? baseCost : null;
+    const prices = validBase !== null ? buildHistoricalSeries(validBase, annualDrift, lastJump, idx) : {};
 
-    ingIdByKey.set(`${catName}::${name}`, { id: ingId, unit, name });
+    const entry: IngredientLookupEntry = { id: ingId, name: ingName, unit, baseCost: validBase };
+    ingLookup.set(`${catName.toLowerCase()}::${ingName.toLowerCase()}`, entry);
+    ingLookup.set(ingName.toLowerCase(), entry);
 
     ops.push({
       type: 'set',
-      path: 'ingredients',
+      path: `stores/${storeId}/ingredients`,
       id: ingId,
       data: {
         id: ingId,
+        storeId,
         sku,
-        name,
-        categoryId: cat.id,
+        name: ingName,
+        categoryId: catInfo.id,
         categoryName: catName,
-        categorySortOrder: cat.sortOrder,
+        categorySortOrder: catInfo.sortOrder,
         unit,
-        supplier: 'Fornecedor Oficial',
+        supplier: 'Planilha Oficial',
         packageSize: 1,
-        baseCost: baseCost !== null && baseCost > 0 ? baseCost : null,
-        alertThresholdPct: cat.threshold,
+        baseCost: validBase,
+        alertThresholdPct: catInfo.threshold,
         prices,
         active: true,
         sortOrder: idx + 1,
@@ -314,1621 +256,2695 @@ async function seedOfficialWorkspace(
         updatedAt: serverTimestamp(),
       },
     });
+  });
 
-    // Generate initial November alerts where MoM > threshold
-    if (prices[latestYm] && prices[prevYm] && prices[prevYm] > 0) {
-      const variationPct = Number(
-        (((prices[latestYm] - prices[prevYm]) / prices[prevYm]) * 100).toFixed(2),
-      );
-      if (variationPct > cat.threshold) {
-        const alertId = `alr_${ingId}_${latestYm}`;
-        ops.push({
-          type: 'set',
-          path: 'alerts',
-          id: alertId,
-          data: {
-            id: alertId,
-            ingredientId: ingId,
-            ingredientName: name,
-            sku,
-            unit,
-            categoryName: catName,
-            yearMonth: latestYm,
-            previousPrice: prices[prevYm],
-            currentPrice: prices[latestYm],
-            variationPct,
-            thresholdPct: cat.threshold,
-            severity: variationPct > cat.threshold * 1.5 ? 'critico' : 'aviso',
-            status: 'aberto',
-            notifiedChannels: 'app,firestore',
-            createdByUid: actorUid,
-            ownerId,
+  // 149 Official Technical Sheets (1 unit)
+  for (const sheet of OFFICIAL_TECHNICAL_SHEETS) {
+    ops.push({
+      type: 'set',
+      path: `stores/${storeId}/recipes`,
+      id: sheet.id,
+      data: {
+        id: sheet.id,
+        storeId,
+        name: sheet.name,
+        category: sheet.category,
+        subcategory: sheet.subcategory,
+        sortOrder: sheet.sortOrder,
+        yieldPortions: sheet.yieldPortions,
+        prepMinutes: sheet.prepMinutes,
+        laborOverhead: sheet.laborOverhead,
+        notes: 'Ficha técnica unitária (1 unidade) — base oficial sincronizada com custos',
+        items: resolveSheetItems(sheet, ingLookup),
+        ownerId,
+        memberIds,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      },
+    });
+  }
+
+  for (const p of OFFICIAL_MENU_PRODUCTS) {
+    const monthlyPrices: Record<string, number> = {};
+    if (p.starterSellingPrice > 0) {
+      MONTHS_12.forEach((ym, mIdx) => {
+        const factor = mIdx < 6 ? 0.94 : mIdx < 10 ? 0.97 : 1;
+        monthlyPrices[ym] = Number((p.starterSellingPrice * factor).toFixed(2));
+      });
+    }
+
+    ops.push({
+      type: 'set',
+      path: `stores/${storeId}/products`,
+      id: p.id,
+      data: {
+        id: p.id,
+        storeId,
+        sku: p.sku,
+        name: p.name,
+        category: p.category,
+        subcategory: p.subcategory,
+        sortOrder: p.sortOrder,
+        recipeId: p.recipeId,
+        sellingPrice: p.starterSellingPrice,
+        packagingCost: p.packagingCost,
+        targetMarginPct: p.targetMarginPct,
+        monthlyVolume: p.monthlyVolume,
+        monthlyPrices,
+        monthlyManualCosts: {},
+        ownerId,
+        memberIds,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      },
+    });
+  }
+
+  return ops;
+}
+
+// ============================================================================
+// 1. BOOTSTRAP, LEGACY MIGRATION & USER PROFILE
+// ============================================================================
+
+export async function ensureUserAndBootstrapStores(firebaseUser: User): Promise<{
+  profile: AuthUser | null;
+  justSeeded: boolean;
+  migratedFromLegacy: boolean;
+}> {
+  const uid = firebaseUser.uid;
+  const email = (firebaseUser.email || '').trim().toLowerCase();
+  const displayName = (firebaseUser.displayName || email.split('@')[0] || 'Usuário').slice(0, 120);
+  const isBootstrapped =
+    email === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase() && firebaseUser.emailVerified === true;
+
+  const userRef = doc(db, 'users', uid);
+
+  try {
+    const userSnap = await getDoc(userRef);
+
+    // Non-bootstrapped user who has NOT been provisioned by a Master yet
+    if (!userSnap.exists() && !isBootstrapped) {
+      return { profile: null, justSeeded: false, migratedFromLegacy: false };
+    }
+
+    let profile: AuthUser;
+
+    if (isBootstrapped) {
+      if (!userSnap.exists()) {
+        await setDoc(userRef, {
+          uid,
+          name: displayName,
+          email: getSessionEmail(email),
+          role: 'admin_master',
+          active: true,
+          authMethod: 'google',
+          assignedStoreIds: ['matriz'],
+          workspaceOwnerId: uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        profile = {
+          uid,
+          name: displayName,
+          email: getSessionEmail(email),
+          role: 'admin_master',
+          active: true,
+          authMethod: 'google',
+          assignedStoreIds: ['matriz'],
+          workspaceOwnerId: uid,
+          photoURL: firebaseUser.photoURL,
+          createdAt: new Date().toISOString(),
+        };
+      } else {
+        const d = userSnap.data();
+        const existingStores = Array.isArray(d.assignedStoreIds) && d.assignedStoreIds.length > 0
+          ? (d.assignedStoreIds as string[])
+          : ['matriz'];
+        // Upgrade legacy admin doc to admin_master + authMethod + assignedStoreIds
+        if (d.role !== 'admin_master' || !d.authMethod || !Array.isArray(d.assignedStoreIds)) {
+          await updateDoc(userRef, {
+            role: 'admin_master',
+            authMethod: 'google',
+            assignedStoreIds: existingStores,
+            workspaceOwnerId: uid,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        profile = {
+          uid,
+          name: String(d.name || displayName),
+          email: String(d.email || getSessionEmail(email)),
+          role: 'admin_master',
+          active: d.active !== false,
+          authMethod: (d.authMethod as AuthMethod) || 'google',
+          assignedStoreIds: existingStores,
+          workspaceOwnerId: String(d.workspaceOwnerId || uid),
+          photoURL: firebaseUser.photoURL,
+          createdAt: timestampToIso(d.createdAt),
+        };
+      }
+
+      // Ensure master & admin role markers exist
+      const masterMarkerRef = doc(db, 'masters', uid);
+      const masterMarkerSnap = await getDoc(masterMarkerRef);
+      if (!masterMarkerSnap.exists()) {
+        await setDoc(masterMarkerRef, {
+          uid,
+          email: getSessionEmail(email),
+          grantedBy: uid,
+          createdAt: serverTimestamp(),
+        });
+      }
+      const adminMarkerRef = doc(db, 'admins', uid);
+      const adminMarkerSnap = await getDoc(adminMarkerRef);
+      if (!adminMarkerSnap.exists()) {
+        await setDoc(adminMarkerRef, {
+          uid,
+          email: getSessionEmail(email),
+          grantedBy: uid,
+          createdAt: serverTimestamp(),
+        });
+      }
+
+      // Check if Loja Matriz exists; if not, create + migrate legacy or seed official 114
+      const matrizRef = doc(db, 'stores', 'matriz');
+      const matrizSnap = await getDoc(matrizRef);
+      let justSeeded = false;
+      let migratedFromLegacy = false;
+
+      if (!matrizSnap.exists() || !matrizSnap.data()?.seeded) {
+        const memberIds = matrizSnap.exists()
+          ? Array.from(new Set<string>([uid, ...((matrizSnap.data()?.memberIds as string[]) || [])]))
+          : [uid];
+
+        if (!matrizSnap.exists()) {
+          await setDoc(matrizRef, {
+            id: 'matriz',
+            name: 'Loja Matriz',
+            code: 'MTZ-01',
+            city: 'Unidade Principal',
+            type: 'matriz',
+            active: true,
+            seeded: false,
+            ownerId: uid,
             memberIds,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
-          },
+          });
+        }
+
+        // Try one-time migration from legacy top-level collections owned by this Master
+        let legacyOps: BatchOp[] = [];
+        try {
+          const [legCats, legIngs, legRecs, legProds] = await Promise.all([
+            getDocs(query(collection(db, 'categories'), where('ownerId', '==', uid))),
+            getDocs(query(collection(db, 'ingredients'), where('ownerId', '==', uid))),
+            getDocs(query(collection(db, 'recipes'), where('ownerId', '==', uid))),
+            getDocs(query(collection(db, 'products'), where('ownerId', '==', uid))),
+          ]);
+
+          if (legIngs.size > 0 && legCats.size > 0) {
+            for (const snap of legCats.docs) {
+              const d = snap.data();
+              const id = sanitizeId(String(d.id || snap.id), 'cat');
+              legacyOps.push({
+                type: 'set',
+                path: 'stores/matriz/categories',
+                id,
+                data: {
+                  id,
+                  storeId: 'matriz',
+                  name: String(d.name || 'Categoria').slice(0, 100),
+                  description: String(d.description || '').slice(0, 300),
+                  alertThresholdPct: Math.max(0.1, Math.min(500, Number(d.alertThresholdPct || 5))),
+                  sortOrder: Math.max(0, Number(d.sortOrder || 0)),
+                  ownerId: uid,
+                  memberIds,
+                  createdAt: serverTimestamp(),
+                  updatedAt: serverTimestamp(),
+                },
+              });
+            }
+
+            for (const snap of legIngs.docs) {
+              const d = snap.data();
+              const id = sanitizeId(String(d.id || snap.id), 'ing');
+              const baseCostNum =
+                d.baseCost !== null && d.baseCost !== undefined && Number(d.baseCost) > 0
+                  ? Number(d.baseCost)
+                  : null;
+              legacyOps.push({
+                type: 'set',
+                path: 'stores/matriz/ingredients',
+                id,
+                data: {
+                  id,
+                  storeId: 'matriz',
+                  sku: String(d.sku || id).slice(0, 40),
+                  name: String(d.name || 'Insumo').slice(0, 140),
+                  categoryId: sanitizeId(String(d.categoryId || 'cat_01'), 'cat'),
+                  categoryName: String(d.categoryName || 'Proteínas').slice(0, 100),
+                  categorySortOrder: Math.max(0, Number(d.categorySortOrder || 0)),
+                  unit: String(d.unit || 'kg').slice(0, 20),
+                  supplier: String(d.supplier || 'Planilha Oficial').slice(0, 140),
+                  packageSize: Math.max(0.01, Number(d.packageSize || 1)),
+                  baseCost: baseCostNum,
+                  alertThresholdPct: Math.max(0.1, Math.min(500, Number(d.alertThresholdPct || 5))),
+                  prices: capMonthMap((d.prices as Record<string, number>) || {}),
+                  active: d.active !== false,
+                  sortOrder: Math.max(0, Number(d.sortOrder || 0)),
+                  ownerId: uid,
+                  memberIds,
+                  createdAt: serverTimestamp(),
+                  updatedAt: serverTimestamp(),
+                },
+              });
+            }
+
+            let legRecOrder = 1;
+            for (const snap of legRecs.docs) {
+              const d = snap.data();
+              const id = sanitizeId(String(d.id || snap.id), 'rec');
+              legacyOps.push({
+                type: 'set',
+                path: 'stores/matriz/recipes',
+                id,
+                data: {
+                  id,
+                  storeId: 'matriz',
+                  name: String(d.name || 'Receita').slice(0, 160),
+                  category: String(d.category || 'Geral').slice(0, 80),
+                  subcategory: String(d.subcategory || '').slice(0, 80),
+                  sortOrder: Math.max(0, Number(d.sortOrder || legRecOrder++)),
+                  yieldPortions: Math.max(1, Number(d.yieldPortions || 1)),
+                  prepMinutes: Math.max(0, Number(d.prepMinutes || 0)),
+                  laborOverhead: Math.max(0, Number(d.laborOverhead || 0)),
+                  notes: String(d.notes || '').slice(0, 500),
+                  items: Array.isArray(d.items) ? d.items.slice(0, 30) : [],
+                  ownerId: uid,
+                  memberIds,
+                  createdAt: serverTimestamp(),
+                  updatedAt: serverTimestamp(),
+                },
+              });
+            }
+
+            let prodOrder = 1;
+            for (const snap of legProds.docs) {
+              const d = snap.data();
+              const id = sanitizeId(String(d.id || snap.id), 'prd');
+              const prodName = String(d.name || 'Produto').slice(0, 160);
+              const sp = Math.max(0, Number(d.sellingPrice || 0));
+              const monthlyPrices: Record<string, number> = {};
+              if (sp > 0) {
+                MONTHS_12.forEach((ym) => {
+                  monthlyPrices[ym] = sp;
+                });
+              }
+              legacyOps.push({
+                type: 'set',
+                path: 'stores/matriz/products',
+                id,
+                data: {
+                  id,
+                  storeId: 'matriz',
+                  sku: String(d.sku || id).slice(0, 40),
+                  name: prodName,
+                  category: String(d.category || inferLegacyProductCategory(prodName)).slice(0, 80),
+                  subcategory: String(d.subcategory || '').slice(0, 80),
+                  sortOrder: Math.max(0, Number(d.sortOrder || prodOrder++)),
+                  recipeId: d.recipeId ? sanitizeId(String(d.recipeId), 'rec') : null,
+                  sellingPrice: sp,
+                  packagingCost: Math.max(0, Number(d.packagingCost || 0)),
+                  targetMarginPct: Math.min(99, Math.max(1, Number(d.targetMarginPct || 55))),
+                  monthlyVolume: Math.max(0, Number(d.monthlyVolume || 0)),
+                  monthlyPrices,
+                  monthlyManualCosts: {},
+                  ownerId: uid,
+                  memberIds,
+                  createdAt: serverTimestamp(),
+                  updatedAt: serverTimestamp(),
+                },
+              });
+            }
+          }
+        } catch {
+          legacyOps = [];
+        }
+
+        if (legacyOps.length > 0) {
+          await commitChunkedOps(legacyOps, OperationType.WRITE, 'stores/matriz');
+          migratedFromLegacy = true;
+        } else {
+          const seedOps = buildOfficialSeedOps('matriz', uid, memberIds);
+          await commitChunkedOps(seedOps, OperationType.WRITE, 'stores/matriz');
+        }
+
+        await updateDoc(matrizRef, {
+          seeded: true,
+          updatedAt: serverTimestamp(),
         });
+
+        const logId = makeDocId('log');
+        await setDoc(doc(db, 'stores/matriz/auditLogs', logId), {
+          id: logId,
+          storeId: 'matriz',
+          storeName: 'Loja Matriz',
+          tableName: 'stores',
+          recordId: 'matriz',
+          action: 'SEED',
+          userId: uid,
+          userEmail: getSessionEmail(email),
+          summary: migratedFromLegacy
+            ? 'Loja Matriz criada automaticamente com migração dos dados anteriores.'
+            : `Loja Matriz inicializada com 10 categorias, 114 ingredientes oficiais, ${OFFICIAL_TECHNICAL_SHEETS.length} fichas técnicas unitárias e ${OFFICIAL_MENU_PRODUCTS.length} produtos do cardápio.`,
+          ownerId: uid,
+          memberIds,
+          createdAt: serverTimestamp(),
+        });
+        justSeeded = true;
       }
+
+      return { profile, justSeeded, migratedFromLegacy };
     }
+
+    // Existing provisioned user (Email/Password or promoted Google account)
+    const d = userSnap.data()!;
+    profile = {
+      uid: String(d.uid || uid),
+      name: String(d.name || displayName),
+      email: String(d.email || getSessionEmail(email)),
+      role: normalizeRole(d.role, false),
+      active: d.active !== false,
+      authMethod: (d.authMethod as AuthMethod) || 'password',
+      assignedStoreIds: Array.isArray(d.assignedStoreIds) ? (d.assignedStoreIds as string[]) : [],
+      workspaceOwnerId: String(d.workspaceOwnerId || ''),
+      photoURL: firebaseUser.photoURL,
+      createdAt: timestampToIso(d.createdAt),
+    };
+
+    return { profile, justSeeded: false, migratedFromLegacy: false };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'users/bootstrap');
   }
-
-  // Recipes & Products
-  for (const r of RECIPE_SEEDS) {
-    const items = r.items
-      .map(([cName, iName, qty, loss]) => {
-        const found = ingIdByKey.get(`${cName}::${iName}`);
-        if (!found) return null;
-        return {
-          ingredientId: found.id,
-          ingredientName: found.name,
-          unit: found.unit,
-          quantity: qty,
-          lossFactorPct: loss,
-        };
-      })
-      .filter(Boolean);
-
-    ops.push({
-      type: 'set',
-      path: 'recipes',
-      id: r.id,
-      data: {
-        id: r.id,
-        name: r.name,
-        category: r.category,
-        yieldPortions: r.yieldPortions,
-        prepMinutes: r.prepMinutes,
-        laborOverhead: r.laborOverhead,
-        notes: 'Ficha técnica oficial sincronizada às cotações vigentes.',
-        items,
-        ownerId,
-        memberIds,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      },
-    });
-
-    ops.push({
-      type: 'set',
-      path: 'products',
-      id: r.product.id,
-      data: {
-        id: r.product.id,
-        sku: r.product.sku,
-        name: r.product.name,
-        recipeId: r.id,
-        sellingPrice: r.product.price,
-        packagingCost: r.product.packaging,
-        targetMarginPct: r.product.targetMargin,
-        monthlyVolume: r.product.volume,
-        ownerId,
-        memberIds,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      },
-    });
-  }
-
-  // Transactions
-  for (let i = 0; i < TRANSACTION_SEEDS.length; i++) {
-    const [date, catName, ingName, qty, unitAmt, notes] = TRANSACTION_SEEDS[i];
-    const cat = catByName.get(catName);
-    const ing = ingIdByKey.get(`${catName}::${ingName}`);
-    if (!cat) continue;
-    const txId = `tx_${String(i + 1).padStart(2, '0')}`;
-    ops.push({
-      type: 'set',
-      path: 'transactions',
-      id: txId,
-      data: {
-        id: txId,
-        transactionDate: date,
-        categoryId: cat.id,
-        categoryName: catName,
-        ingredientId: ing ? ing.id : null,
-        ingredientName: ing ? ing.name : null,
-        userId: actorUid,
-        userName: actorName,
-        type: 'compra',
-        quantity: qty,
-        unitAmount: unitAmt,
-        totalAmount: Number((qty * unitAmt).toFixed(2)),
-        notes,
-        ownerId,
-        memberIds,
-        createdAt: serverTimestamp(),
-      },
-    });
-  }
-
-  // Initial SEED Audit Log
-  const seedLogId = 'log_seed_initial';
-  ops.push({
-    type: 'set',
-    path: 'auditLogs',
-    id: seedLogId,
-    data: {
-      id: seedLogId,
-      tableName: 'ingredients',
-      recordId: null,
-      action: 'SEED',
-      userId: actorUid,
-      userEmail: actorEmail,
-      summary: `Carga inicial concluída no Cloud Firestore: ${CATEGORY_SEEDS.length} categorias, ${RAW_OFFICIAL_CATALOG.length} ingredientes oficiais e ${RECIPE_SEEDS.length} fichas técnicas.`,
-      ownerId,
-      memberIds,
-      createdAt: serverTimestamp(),
-    },
-  });
-
-  await commitChunkedOps(ops, OperationType.CREATE, 'seedWorkspace');
 }
 
-export function subscribeWorkspaceData(
-  user: AuthUser,
-  onChange: (partial: Partial<WorkspaceCollections>) => void,
+// ============================================================================
+// 2. REAL-TIME SUBSCRIPTIONS (NETWORK META + ACTIVE STORE)
+// ============================================================================
+
+export function subscribeNetworkMeta(
+  currentUser: AuthUser,
+  onData: (payload: { stores: StoreDoc[]; users: AuthUser[] }) => void,
   onError: (err: Error) => void,
-): () => void {
+): Unsubscribe {
+  let stores: StoreDoc[] = [];
+  let users: AuthUser[] = [];
   const unsubs: Unsubscribe[] = [];
-  const uid = user.uid;
-  const isBootstrapped = user.email.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
 
-  const wrapErr = (path: string) => (err: Error) => {
-    console.error(`Firestore snapshot error (${path}):`, err);
-    onError(err);
-  };
+  const emit = () => onData({ stores, users });
 
-  // 1. workspaceMeta
-  unsubs.push(
-    onSnapshot(
-      query(collection(db, 'workspaceMeta'), where('memberIds', 'array-contains', uid)),
-      (snap) => {
-        const first = snap.docs[0]?.data();
-        onChange({
-          meta: first
-            ? {
-                id: first.id || snap.docs[0].id,
-                seeded: Boolean(first.seeded),
-                ownerId: first.ownerId,
-                memberIds: Array.isArray(first.memberIds) ? first.memberIds : [first.ownerId],
-                retentionAuditDays: Number(first.retentionAuditDays || 365),
-                retentionAlertsDays: Number(first.retentionAlertsDays || 180),
-                retentionBackupsDays: Number(first.retentionBackupsDays || 180),
-                lastRetentionRunAt: first.lastRetentionRunAt ?? null,
-                createdAt: timestampToIso(first.createdAt),
-                updatedAt: timestampToIso(first.updatedAt),
-              }
-            : null,
-        });
-      },
-      wrapErr('workspaceMeta'),
-    ),
+  const qStores = query(
+    collection(db, 'stores'),
+    where('memberIds', 'array-contains', currentUser.uid),
   );
 
-  // 2. categories
   unsubs.push(
     onSnapshot(
-      query(collection(db, 'categories'), where('memberIds', 'array-contains', uid)),
+      qStores,
       (snap) => {
-        const categories: CategoryRow[] = snap.docs
+        stores = snap.docs
           .map((d) => {
-            const v = d.data();
+            const x = d.data();
             return {
-              id: d.id,
-              name: String(v.name || ''),
-              description: String(v.description || ''),
-              alert_threshold_pct: Number(v.alertThresholdPct || 5),
-              sort_order: Number(v.sortOrder || 0),
-              ownerId: v.ownerId,
-              memberIds: v.memberIds,
+              id: String(x.id || d.id),
+              name: String(x.name || 'Loja'),
+              code: String(x.code || d.id.toUpperCase()),
+              city: String(x.city || ''),
+              type: (x.type as StoreType) || 'filial',
+              active: x.active !== false,
+              seeded: Boolean(x.seeded),
+              ownerId: String(x.ownerId || ''),
+              memberIds: Array.isArray(x.memberIds) ? (x.memberIds as string[]) : [],
+              createdAt: timestampToIso(x.createdAt),
+              updatedAt: timestampToIso(x.updatedAt),
             };
           })
-          .sort((a, b) => a.sort_order - b.sort_order);
-        onChange({ categories });
+          .sort((a, b) => {
+            if (a.type === 'matriz' && b.type !== 'matriz') return -1;
+            if (b.type === 'matriz' && a.type !== 'matriz') return 1;
+            return a.name.localeCompare(b.name, 'pt-BR');
+          });
+        emit();
       },
-      wrapErr('categories'),
+      (err) => onError(err),
     ),
   );
 
-  // 3. ingredients
-  unsubs.push(
-    onSnapshot(
-      query(collection(db, 'ingredients'), where('memberIds', 'array-contains', uid)),
-      (snap) => {
-        const ingredients: FsIngredientDoc[] = snap.docs.map((d) => {
-          const v = d.data();
-          return {
-            id: d.id,
-            sku: String(v.sku || ''),
-            name: String(v.name || ''),
-            categoryId: String(v.categoryId || ''),
-            categoryName: String(v.categoryName || ''),
-            categorySortOrder: Number(v.categorySortOrder || 0),
-            unit: String(v.unit || 'kg'),
-            supplier: String(v.supplier || ''),
-            packageSize: Number(v.packageSize || 1),
-            baseCost: v.baseCost !== null && v.baseCost !== undefined ? Number(v.baseCost) : null,
-            alertThresholdPct: Number(v.alertThresholdPct || 5),
-            prices: (v.prices && typeof v.prices === 'object' ? v.prices : {}) as Record<string, number>,
-            active: v.active !== false,
-            sortOrder: Number(v.sortOrder || 0),
-            ownerId: String(v.ownerId || ''),
-            memberIds: Array.isArray(v.memberIds) ? v.memberIds : [],
-            createdAt: timestampToIso(v.createdAt),
-            updatedAt: timestampToIso(v.updatedAt),
-          };
-        });
-        onChange({ ingredients });
-      },
-      wrapErr('ingredients'),
-    ),
-  );
-
-  // 4. recipes
-  unsubs.push(
-    onSnapshot(
-      query(collection(db, 'recipes'), where('memberIds', 'array-contains', uid)),
-      (snap) => {
-        const recipes: FsRecipeDoc[] = snap.docs.map((d) => {
-          const v = d.data();
-          return {
-            id: d.id,
-            name: String(v.name || ''),
-            category: String(v.category || ''),
-            yieldPortions: Number(v.yieldPortions || 1),
-            prepMinutes: Number(v.prepMinutes || 0),
-            laborOverhead: Number(v.laborOverhead || 0),
-            notes: String(v.notes || ''),
-            items: Array.isArray(v.items) ? v.items : [],
-            ownerId: String(v.ownerId || ''),
-            memberIds: Array.isArray(v.memberIds) ? v.memberIds : [],
-          };
-        });
-        onChange({ recipes });
-      },
-      wrapErr('recipes'),
-    ),
-  );
-
-  // 5. products
-  unsubs.push(
-    onSnapshot(
-      query(collection(db, 'products'), where('memberIds', 'array-contains', uid)),
-      (snap) => {
-        const products: FsProductDoc[] = snap.docs.map((d) => {
-          const v = d.data();
-          return {
-            id: d.id,
-            sku: String(v.sku || ''),
-            name: String(v.name || ''),
-            recipeId: v.recipeId ?? null,
-            sellingPrice: Number(v.sellingPrice || 0),
-            packagingCost: Number(v.packagingCost || 0),
-            targetMarginPct: Number(v.targetMarginPct || 55),
-            monthlyVolume: Number(v.monthlyVolume || 0),
-            ownerId: String(v.ownerId || ''),
-            memberIds: Array.isArray(v.memberIds) ? v.memberIds : [],
-          };
-        });
-        onChange({ products });
-      },
-      wrapErr('products'),
-    ),
-  );
-
-  // 6. alerts
-  unsubs.push(
-    onSnapshot(
-      query(collection(db, 'alerts'), where('memberIds', 'array-contains', uid)),
-      (snap) => {
-        const alerts: PriceAlertRow[] = snap.docs
-          .map((d) => {
-            const v = d.data();
-            return {
-              id: d.id,
-              ingredient_id: String(v.ingredientId || ''),
-              ingredient_name: String(v.ingredientName || ''),
-              sku: String(v.sku || ''),
-              unit: String(v.unit || ''),
-              category_name: String(v.categoryName || ''),
-              year_month: String(v.yearMonth || ''),
-              previous_price: Number(v.previousPrice || 0),
-              current_price: Number(v.currentPrice || 0),
-              variation_pct: Number(v.variationPct || 0),
-              threshold_pct: Number(v.thresholdPct || 5),
-              severity: (v.severity === 'critico' ? 'critico' : 'aviso') as 'aviso' | 'critico',
-              status: (v.status || 'aberto') as 'aberto' | 'reconhecido' | 'resolvido',
-              notified_channels: String(v.notifiedChannels || 'app'),
-              created_by_uid: String(v.createdByUid || ''),
-              created_at: timestampToIso(v.createdAt),
-            };
-          })
-          .sort((a, b) => b.created_at.localeCompare(a.created_at));
-        onChange({ alerts });
-      },
-      wrapErr('alerts'),
-    ),
-  );
-
-  // 7. transactions
-  unsubs.push(
-    onSnapshot(
-      query(collection(db, 'transactions'), where('memberIds', 'array-contains', uid)),
-      (snap) => {
-        const transactions: TransactionRow[] = snap.docs
-          .map((d) => {
-            const v = d.data();
-            return {
-              id: d.id,
-              transaction_date: String(v.transactionDate || ''),
-              category_id: String(v.categoryId || ''),
-              category_name: String(v.categoryName || ''),
-              ingredient_id: v.ingredientId ?? null,
-              ingredient_name: v.ingredientName ?? null,
-              user_id: String(v.userId || ''),
-              user_name: String(v.userName || ''),
-              type: (v.type || 'compra') as 'compra' | 'ajuste' | 'receita',
-              quantity: Number(v.quantity || 0),
-              unit_amount: Number(v.unitAmount || 0),
-              total_amount: Number(v.totalAmount || 0),
-              notes: String(v.notes || ''),
-              created_at: timestampToIso(v.createdAt),
-            };
-          })
-          .sort((a, b) => b.transaction_date.localeCompare(a.transaction_date));
-        onChange({ transactions });
-      },
-      wrapErr('transactions'),
-    ),
-  );
-
-  // 8. auditLogs
-  unsubs.push(
-    onSnapshot(
-      query(collection(db, 'auditLogs'), where('memberIds', 'array-contains', uid)),
-      (snap) => {
-        const auditLogs: AuditLogRow[] = snap.docs
-          .map((d) => {
-            const v = d.data();
-            return {
-              id: d.id,
-              table_name: String(v.tableName || ''),
-              record_id: v.recordId ?? null,
-              action: String(v.action || ''),
-              user_id: String(v.userId || ''),
-              user_email: String(v.userEmail || ''),
-              summary: String(v.summary || ''),
-              created_at: timestampToIso(v.createdAt),
-            };
-          })
-          .sort((a, b) => b.created_at.localeCompare(a.created_at));
-        onChange({ auditLogs });
-      },
-      wrapErr('auditLogs'),
-    ),
-  );
-
-  // 9. backupHistory
-  unsubs.push(
-    onSnapshot(
-      query(collection(db, 'backupHistory'), where('memberIds', 'array-contains', uid)),
-      (snap) => {
-        const backupHistory: BackupHistoryRow[] = snap.docs
-          .map((d) => {
-            const v = d.data();
-            return {
-              id: d.id,
-              destination: (v.destination === 'google_drive' ? 'google_drive' : 'json_snapshot') as
-                | 'google_drive'
-                | 'json_snapshot',
-              filename: String(v.filename || ''),
-              size_bytes: Number(v.sizeBytes || 0),
-              drive_file_id: v.driveFileId ?? null,
-              checksum_sha256: String(v.checksumSha256 || ''),
-              created_by: String(v.createdByEmail || ''),
-              created_at: timestampToIso(v.createdAt),
-            };
-          })
-          .sort((a, b) => b.created_at.localeCompare(a.created_at));
-        onChange({ backupHistory });
-      },
-      wrapErr('backupHistory'),
-    ),
-  );
-
-  // 10. users (RBAC-compliant list query)
-  const usersQuery = isBootstrapped
+  const isBootstrapped =
+    currentUser.email.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
+  const qUsers = isBootstrapped
     ? collection(db, 'users')
-    : user.role === 'admin'
-      ? query(collection(db, 'users'), where('workspaceOwnerId', '==', uid))
-      : query(collection(db, 'users'), where('uid', '==', uid));
+    : currentUser.role === 'admin_master'
+      ? query(collection(db, 'users'), where('workspaceOwnerId', '==', currentUser.uid))
+      : query(collection(db, 'users'), where('uid', '==', currentUser.uid));
 
   unsubs.push(
     onSnapshot(
-      usersQuery,
+      qUsers,
       (snap) => {
-        const users: AuthUser[] = snap.docs
+        users = snap.docs
           .map((d) => {
-            const v = d.data();
+            const x = d.data();
+            const isBoot =
+              String(x.email || '').toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
             return {
-              uid: String(v.uid || d.id),
-              name: String(v.name || ''),
-              email: String(v.email || ''),
-              role: (v.role === 'admin' ? 'admin' : 'funcionario') as UserRole,
-              active: v.active !== false,
-              workspaceOwnerId: String(v.workspaceOwnerId || ''),
-              createdAt: timestampToIso(v.createdAt),
+              uid: String(x.uid || d.id),
+              name: String(x.name || 'Usuário'),
+              email: String(x.email || ''),
+              role: normalizeRole(x.role, isBoot),
+              active: x.active !== false,
+              authMethod: (x.authMethod as AuthMethod) || 'password',
+              assignedStoreIds: Array.isArray(x.assignedStoreIds)
+                ? (x.assignedStoreIds as string[])
+                : [],
+              workspaceOwnerId: String(x.workspaceOwnerId || ''),
+              createdAt: timestampToIso(x.createdAt),
             };
           })
-          .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
-        onChange({ users });
+          .sort((a, b) => {
+            const order: Record<UserRole, number> = { admin_master: 0, admin: 1, franqueado: 2 };
+            if (order[a.role] !== order[b.role]) return order[a.role] - order[b.role];
+            return a.name.localeCompare(b.name, 'pt-BR');
+          });
+        emit();
       },
-      wrapErr('users'),
+      (err) => onError(err),
     ),
   );
 
   return () => {
-    for (const unsub of unsubs) unsub();
+    for (const u of unsubs) u();
   };
 }
 
-// ==================== DOMAIN MUTATIONS ====================
-
-export async function upsertMonthlyQuotationFs(params: {
-  user: AuthUser;
-  meta: FsWorkspaceMeta;
-  ingredient: FsIngredientDoc;
-  yearMonth: string;
-  unitPrice: number;
-  notes?: string;
-}): Promise<{ alertTriggered: boolean; variationPct: number | null }> {
-  const { user, meta, ingredient, yearMonth, unitPrice, notes } = params;
-  if (!(unitPrice > 0)) {
-    throw new Error('O valor da cotação deve ser estritamente positivo.');
-  }
-  const cleanPrice = Number(unitPrice.toFixed(4));
-  const nextPrices: Record<string, number> = {
-    ...(ingredient.prices || {}),
-    [yearMonth]: cleanPrice,
+export function subscribeStoreData(
+  store: StoreDoc,
+  currentUser: AuthUser,
+  onData: (data: StoreCollections) => void,
+  onError: (err: Error) => void,
+): Unsubscribe {
+  const state: StoreCollections = {
+    store,
+    categories: [],
+    ingredients: [],
+    recipes: [],
+    products: [],
+    auditLogs: [],
+    backupHistory: [],
+    coreReady: false,
   };
+
+  const hydrated = {
+    categories: false,
+    ingredients: false,
+    recipes: false,
+    products: false,
+  };
+
+  const emit = () => {
+    state.coreReady =
+      hydrated.categories && hydrated.ingredients && hydrated.recipes && hydrated.products;
+    onData({ ...state, store });
+  };
+  const unsubs: Unsubscribe[] = [];
+  const memberFilter = where('memberIds', 'array-contains', currentUser.uid);
+  const base = `stores/${store.id}`;
+
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, `${base}/categories`), memberFilter),
+      (snap) => {
+        state.categories = snap.docs
+          .map((d) => {
+            const x = d.data();
+            return {
+              id: String(x.id || d.id),
+              storeId: String(x.storeId || store.id),
+              name: String(x.name || ''),
+              description: String(x.description || ''),
+              alert_threshold_pct: Number(x.alertThresholdPct || 5),
+              sort_order: Number(x.sortOrder || 0),
+              ownerId: String(x.ownerId || ''),
+              memberIds: (x.memberIds as string[]) || [],
+            };
+          })
+          .sort((a, b) => a.sort_order - b.sort_order);
+        hydrated.categories = true;
+        emit();
+      },
+      (err) => onError(err),
+    ),
+  );
+
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, `${base}/ingredients`), memberFilter),
+      (snap) => {
+        state.ingredients = snap.docs
+          .map((d) => {
+            const x = d.data();
+            return {
+              id: String(x.id || d.id),
+              storeId: String(x.storeId || store.id),
+              sku: String(x.sku || ''),
+              name: String(x.name || ''),
+              categoryId: String(x.categoryId || ''),
+              categoryName: String(x.categoryName || ''),
+              categorySortOrder: Number(x.categorySortOrder || 0),
+              unit: String(x.unit || 'kg'),
+              supplier: String(x.supplier || ''),
+              packageSize: Number(x.packageSize || 1),
+              baseCost: x.baseCost !== null && x.baseCost !== undefined ? Number(x.baseCost) : null,
+              alertThresholdPct: Number(x.alertThresholdPct || 5),
+              prices: (x.prices as Record<string, number>) || {},
+              active: x.active !== false,
+              sortOrder: Number(x.sortOrder || 0),
+              ownerId: String(x.ownerId || ''),
+              memberIds: (x.memberIds as string[]) || [],
+              createdAt: timestampToIso(x.createdAt),
+              updatedAt: timestampToIso(x.updatedAt),
+            };
+          })
+          .sort((a, b) =>
+            a.categorySortOrder !== b.categorySortOrder
+              ? a.categorySortOrder - b.categorySortOrder
+              : a.sortOrder - b.sortOrder,
+          );
+        hydrated.ingredients = true;
+        emit();
+      },
+      (err) => onError(err),
+    ),
+  );
+
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, `${base}/recipes`), memberFilter),
+      (snap) => {
+        state.recipes = snap.docs
+          .map((d) => {
+            const x = d.data();
+            const recName = String(x.name || '');
+            return {
+              id: String(x.id || d.id),
+              storeId: String(x.storeId || store.id),
+              name: recName,
+              category: String(x.category || inferLegacyProductCategory(recName)),
+              subcategory: String(x.subcategory || ''),
+              sortOrder: Number(x.sortOrder || 0),
+              yieldPortions: Number(x.yieldPortions || 1),
+              prepMinutes: Number(x.prepMinutes || 0),
+              laborOverhead: Number(x.laborOverhead || 0),
+              notes: String(x.notes || ''),
+              items: Array.isArray(x.items) ? (x.items as FsRecipeItem[]) : [],
+              ownerId: String(x.ownerId || ''),
+              memberIds: (x.memberIds as string[]) || [],
+            };
+          })
+          .sort((a, b) => {
+            if (a.sortOrder > 0 && b.sortOrder > 0 && a.sortOrder !== b.sortOrder) {
+              return a.sortOrder - b.sortOrder;
+            }
+            return a.name.localeCompare(b.name, 'pt-BR');
+          });
+        hydrated.recipes = true;
+        emit();
+      },
+      (err) => onError(err),
+    ),
+  );
+
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, `${base}/products`), memberFilter),
+      (snap) => {
+        state.products = snap.docs
+          .map((d) => {
+            const x = d.data();
+            const prodName = String(x.name || '');
+            return {
+              id: String(x.id || d.id),
+              storeId: String(x.storeId || store.id),
+              sku: String(x.sku || ''),
+              name: prodName,
+              category: String(x.category || inferLegacyProductCategory(prodName)),
+              subcategory: String(x.subcategory || ''),
+              sortOrder: Number(x.sortOrder || 0),
+              recipeId: x.recipeId ? String(x.recipeId) : null,
+              sellingPrice: Number(x.sellingPrice || 0),
+              packagingCost: Number(x.packagingCost || 0),
+              targetMarginPct: Number(x.targetMarginPct || 55),
+              monthlyVolume: Number(x.monthlyVolume || 0),
+              monthlyPrices: (x.monthlyPrices as Record<string, number>) || {},
+              monthlyManualCosts: (x.monthlyManualCosts as Record<string, number>) || {},
+              ownerId: String(x.ownerId || ''),
+              memberIds: (x.memberIds as string[]) || [],
+            };
+          })
+          .sort((a, b) => {
+            if (a.sortOrder > 0 && b.sortOrder > 0 && a.sortOrder !== b.sortOrder) {
+              return a.sortOrder - b.sortOrder;
+            }
+            return a.name.localeCompare(b.name, 'pt-BR');
+          });
+        hydrated.products = true;
+        emit();
+      },
+      (err) => onError(err),
+    ),
+  );
+
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, `${base}/auditLogs`), memberFilter),
+      (snap) => {
+        state.auditLogs = snap.docs
+          .map((d) => {
+            const x = d.data();
+            return {
+              id: String(x.id || d.id),
+              store_id: String(x.storeId || store.id),
+              store_name: String(x.storeName || store.name),
+              table_name: String(x.tableName || ''),
+              record_id: x.recordId ? String(x.recordId) : null,
+              action: String(x.action || 'UPDATE'),
+              user_id: String(x.userId || ''),
+              user_email: String(x.userEmail || ''),
+              summary: String(x.summary || ''),
+              created_at: timestampToIso(x.createdAt),
+            };
+          })
+          .sort((a, b) => b.created_at.localeCompare(a.created_at))
+          .slice(0, 250);
+        emit();
+      },
+      (err) => onError(err),
+    ),
+  );
+
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, `${base}/backupHistory`), memberFilter),
+      (snap) => {
+        state.backupHistory = snap.docs
+          .map((d) => {
+            const x = d.data();
+            return {
+              id: String(x.id || d.id),
+              store_id: String(x.storeId || store.id),
+              destination: (x.destination as 'google_drive' | 'json_snapshot') || 'json_snapshot',
+              filename: String(x.filename || ''),
+              size_bytes: Number(x.sizeBytes || 0),
+              drive_file_id: x.driveFileId ? String(x.driveFileId) : null,
+              checksum_sha256: String(x.checksumSha256 || ''),
+              created_by: String(x.createdByEmail || ''),
+              created_at: timestampToIso(x.createdAt),
+            };
+          })
+          .sort((a, b) => b.created_at.localeCompare(a.created_at))
+          .slice(0, 40);
+        emit();
+      },
+      (err) => onError(err),
+    ),
+  );
+
+  return () => {
+    for (const u of unsubs) u();
+  };
+}
+
+// ============================================================================
+// 3. ACTIVITY LOGGING HELPER
+// ============================================================================
+
+export async function writeStoreAuditLog(
+  store: StoreDoc,
+  currentUser: AuthUser,
+  entry: {
+    tableName: string;
+    recordId: string | null;
+    action:
+      | 'INSERT'
+      | 'UPDATE'
+      | 'DELETE'
+      | 'IMPORT'
+      | 'BACKUP'
+      | 'RESTORE'
+      | 'REPLICATE'
+      | 'SEED'
+      | 'STORE'
+      | 'USER';
+    summary: string;
+  },
+): Promise<void> {
+  const id = makeDocId('log');
+  const memberIds = ensureMemberIds(store, currentUser.uid);
+  try {
+    await setDoc(doc(db, `stores/${store.id}/auditLogs`, id), {
+      id,
+      storeId: store.id,
+      storeName: store.name.slice(0, 120),
+      tableName: entry.tableName.slice(0, 60),
+      recordId: entry.recordId ? entry.recordId.slice(0, 80) : null,
+      action: entry.action,
+      userId: currentUser.uid,
+      userEmail: getSessionEmail(currentUser.email).slice(0, 200),
+      summary: entry.summary.slice(0, 600),
+      ownerId: store.ownerId,
+      memberIds,
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    console.warn('Non-blocking audit log write failed:', err);
+  }
+}
+
+export async function clearStoreLogsFs(
+  store: StoreDoc,
+  currentUser: AuthUser,
+  logs: AuditLogRow[],
+): Promise<void> {
+  const ops: BatchOp[] = logs.map((l) => ({
+    type: 'delete',
+    path: `stores/${store.id}/auditLogs`,
+    id: l.id,
+  }));
+  await commitChunkedOps(ops, OperationType.DELETE, `stores/${store.id}/auditLogs`);
+  await writeStoreAuditLog(store, currentUser, {
+    tableName: 'auditLogs',
+    recordId: store.id,
+    action: 'DELETE',
+    summary: `Histórico de logs limpo (${logs.length} registros removidos) na loja ${store.name}.`,
+  });
+}
+
+// ============================================================================
+// 4. STORE COST SPREADSHEET MUTATIONS
+// ============================================================================
+
+export async function upsertIngredientPriceFs(
+  store: StoreDoc,
+  currentUser: AuthUser,
+  ingredient: FsIngredientDoc,
+  yearMonth: string,
+  newPrice: number,
+): Promise<void> {
+  if (!Number.isFinite(newPrice) || newPrice <= 0) {
+    throw new Error('O preço informado deve ser maior que zero.');
+  }
+  const rounded =
+    Math.abs(newPrice * 100 - Math.round(newPrice * 100)) > 1e-6 || newPrice < 1
+      ? Number(newPrice.toFixed(4))
+      : Number(newPrice.toFixed(2));
+
+  const nextPrices = capMonthMap({ ...(ingredient.prices || {}), [yearMonth]: rounded });
+  const latestKey = Object.keys(nextPrices).sort().pop();
   const nextBaseCost =
-    ingredient.baseCost === null || yearMonth === MONTHS_12[MONTHS_12.length - 1]
-      ? cleanPrice
-      : ingredient.baseCost;
+    ingredient.baseCost === null || yearMonth === latestKey ? rounded : ingredient.baseCost;
 
-  const prevYm = previousYearMonth(yearMonth);
-  const prevPrice = ingredient.prices?.[prevYm];
-  let variationPct: number | null = null;
-  let alertTriggered = false;
+  try {
+    await updateDoc(doc(db, `stores/${store.id}/ingredients`, ingredient.id), {
+      prices: nextPrices,
+      baseCost: nextBaseCost,
+      updatedAt: serverTimestamp(),
+    });
+    await writeStoreAuditLog(store, currentUser, {
+      tableName: 'ingredients',
+      recordId: ingredient.id,
+      action: 'UPDATE',
+      summary: `Cotação de "${ingredient.name}" em ${yearMonth} atualizada para R$ ${rounded.toFixed(2).replace('.', ',')}.`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `stores/${store.id}/ingredients/${ingredient.id}`);
+  }
+}
 
+export async function addMonthColumnFs(
+  store: StoreDoc,
+  currentUser: AuthUser,
+  ingredients: FsIngredientDoc[],
+  targetYearMonth: string,
+  sourceYearMonth?: string,
+): Promise<void> {
+  const ops: BatchOp[] = [];
+  for (const ing of ingredients) {
+    if (ing.active === false) continue;
+    const keys = Object.keys(ing.prices || {}).sort();
+    const copyFrom =
+      sourceYearMonth && ing.prices?.[sourceYearMonth]
+        ? ing.prices[sourceYearMonth]
+        : keys.length > 0
+          ? ing.prices[keys[keys.length - 1]]
+          : ing.baseCost;
+
+    if (typeof copyFrom === 'number' && copyFrom > 0 && !ing.prices?.[targetYearMonth]) {
+      const nextPrices = capMonthMap({ ...(ing.prices || {}), [targetYearMonth]: copyFrom });
+      ops.push({
+        type: 'update',
+        path: `stores/${store.id}/ingredients`,
+        id: ing.id,
+        data: {
+          prices: nextPrices,
+          updatedAt: serverTimestamp(),
+        },
+      });
+    }
+  }
+  if (ops.length > 0) {
+    await commitChunkedOps(ops, OperationType.UPDATE, `stores/${store.id}/ingredients`);
+  }
+  await writeStoreAuditLog(store, currentUser, {
+    tableName: 'ingredients',
+    recordId: targetYearMonth,
+    action: 'INSERT',
+    summary: `Nova competência ${targetYearMonth} aberta (${ops.length} insumos inicializados).`,
+  });
+}
+
+export async function createIngredientFs(
+  store: StoreDoc,
+  currentUser: AuthUser,
+  categories: CategoryRow[],
+  existingIngredients: FsIngredientDoc[],
+  payload: {
+    name: string;
+    categoryId: string;
+    unit: string;
+    supplier: string;
+    packageSize: number;
+    alertThresholdPct: number;
+    initialPrice: number | null;
+    yearMonth: string;
+  },
+): Promise<void> {
+  const cat = categories.find((c) => c.id === payload.categoryId) || categories[0];
+  if (!cat) throw new Error('Cadastre ao menos uma categoria antes de criar um ingrediente.');
+
+  const id = makeDocId('ing');
+  const nextNum = existingIngredients.length + 1;
+  const sku = `INS-${String(nextNum).padStart(3, '0')}`;
+  const validPrice =
+    payload.initialPrice !== null && Number.isFinite(payload.initialPrice) && payload.initialPrice > 0
+      ? Number(payload.initialPrice.toFixed(4))
+      : null;
+
+  const prices: Record<string, number> = {};
+  if (validPrice !== null) {
+    prices[payload.yearMonth] = validPrice;
+  }
+
+  const memberIds = ensureMemberIds(store, currentUser.uid);
+
+  try {
+    await setDoc(doc(db, `stores/${store.id}/ingredients`, id), {
+      id,
+      storeId: store.id,
+      sku,
+      name: payload.name.trim().slice(0, 140),
+      categoryId: cat.id,
+      categoryName: cat.name.slice(0, 100),
+      categorySortOrder: cat.sort_order,
+      unit: (payload.unit.trim() || 'kg').slice(0, 20),
+      supplier: (payload.supplier.trim() || 'Planilha Oficial').slice(0, 140),
+      packageSize: Math.max(0.01, Number(payload.packageSize || 1)),
+      baseCost: validPrice,
+      alertThresholdPct: Math.min(500, Math.max(0.1, Number(payload.alertThresholdPct || cat.alert_threshold_pct || 5))),
+      prices,
+      active: true,
+      sortOrder: nextNum,
+      ownerId: store.ownerId,
+      memberIds,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await writeStoreAuditLog(store, currentUser, {
+      tableName: 'ingredients',
+      recordId: id,
+      action: 'INSERT',
+      summary: `Ingrediente "${payload.name.trim()}" (${sku}) adicionado à categoria ${cat.name}.`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `stores/${store.id}/ingredients/${id}`);
+  }
+}
+
+export async function deleteIngredientFs(
+  store: StoreDoc,
+  currentUser: AuthUser,
+  ingredient: FsIngredientDoc,
+): Promise<void> {
+  try {
+    await deleteDoc(doc(db, `stores/${store.id}/ingredients`, ingredient.id));
+    await writeStoreAuditLog(store, currentUser, {
+      tableName: 'ingredients',
+      recordId: ingredient.id,
+      action: 'DELETE',
+      summary: `Ingrediente "${ingredient.name}" (${ingredient.sku}) removido da loja ${store.name}.`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `stores/${store.id}/ingredients/${ingredient.id}`);
+  }
+}
+
+export async function updateCategoryThresholdFs(
+  store: StoreDoc,
+  currentUser: AuthUser,
+  category: CategoryRow,
+  ingredientsInCategory: FsIngredientDoc[],
+  thresholdPct: number,
+): Promise<void> {
+  const safeVal = Math.min(500, Math.max(0.5, Number(thresholdPct)));
   const ops: BatchOp[] = [
     {
       type: 'update',
-      path: 'ingredients',
-      id: ingredient.id,
+      path: `stores/${store.id}/categories`,
+      id: category.id,
       data: {
-        prices: nextPrices,
-        baseCost: nextBaseCost,
+        alertThresholdPct: safeVal,
         updatedAt: serverTimestamp(),
       },
     },
   ];
+  for (const ing of ingredientsInCategory) {
+    ops.push({
+      type: 'update',
+      path: `stores/${store.id}/ingredients`,
+      id: ing.id,
+      data: {
+        alertThresholdPct: safeVal,
+        updatedAt: serverTimestamp(),
+      },
+    });
+  }
+  await commitChunkedOps(ops, OperationType.UPDATE, `stores/${store.id}/categories/${category.id}`);
+  await writeStoreAuditLog(store, currentUser, {
+    tableName: 'categories',
+    recordId: category.id,
+    action: 'UPDATE',
+    summary: `Limite de variação mensal da categoria "${category.name}" ajustado para ${safeVal.toFixed(1)}%.`,
+  });
+}
 
-  if (typeof prevPrice === 'number' && prevPrice > 0) {
-    variationPct = Number((((cleanPrice - prevPrice) / prevPrice) * 100).toFixed(2));
-    if (variationPct > ingredient.alertThresholdPct) {
-      alertTriggered = true;
-      const alertId = makeDocId(`alr_${ingredient.id}`);
-      const severity = variationPct > ingredient.alertThresholdPct * 1.5 ? 'critico' : 'aviso';
+// ============================================================================
+// 5. RECIPES & MONTH-BY-MONTH CMV PROJECTION MUTATIONS
+// ============================================================================
+
+export async function updateProductMonthCellFs(
+  store: StoreDoc,
+  currentUser: AuthUser,
+  product: FsProductDoc,
+  yearMonth: string,
+  latestMonth: string,
+  patch: {
+    sellingPrice?: number;
+    manualCost?: number | null;
+    applyToAllMonths?: boolean;
+    allMonths?: string[];
+  },
+): Promise<void> {
+  const nextPrices = { ...(product.monthlyPrices || {}) };
+  const nextManualCosts = { ...(product.monthlyManualCosts || {}) };
+  let nextSellingPrice = Math.max(0, Number(product.sellingPrice || 0));
+  const parts: string[] = [];
+  const targetMonths =
+    patch.applyToAllMonths && patch.allMonths && patch.allMonths.length > 0
+      ? patch.allMonths
+      : [yearMonth];
+
+  if (patch.sellingPrice !== undefined) {
+    if (!Number.isFinite(patch.sellingPrice) || patch.sellingPrice <= 0) {
+      throw new Error('O preço de venda deve ser maior que zero.');
+    }
+    const rounded = Number(patch.sellingPrice.toFixed(2));
+    for (const ym of targetMonths) {
+      nextPrices[ym] = rounded;
+    }
+    if (patch.applyToAllMonths || yearMonth >= latestMonth || nextSellingPrice === 0) {
+      nextSellingPrice = rounded;
+    }
+    parts.push(
+      patch.applyToAllMonths
+        ? `preço de venda R$ ${rounded.toFixed(2).replace('.', ',')} aplicado a ${targetMonths.length} meses`
+        : `preço de venda R$ ${rounded.toFixed(2).replace('.', ',')}`,
+    );
+  }
+
+  if (patch.manualCost !== undefined) {
+    if (patch.manualCost === null || patch.manualCost <= 0) {
+      for (const ym of targetMonths) {
+        delete nextManualCosts[ym];
+      }
+      parts.push('custo restaurado para cálculo automático da ficha técnica');
+    } else {
+      const rounded = Number(patch.manualCost.toFixed(2));
+      for (const ym of targetMonths) {
+        nextManualCosts[ym] = rounded;
+      }
+      parts.push(
+        patch.applyToAllMonths
+          ? `custo manual R$ ${rounded.toFixed(2).replace('.', ',')} aplicado a ${targetMonths.length} meses`
+          : `custo manual R$ ${rounded.toFixed(2).replace('.', ',')}`,
+      );
+    }
+  }
+
+  try {
+    await updateDoc(doc(db, `stores/${store.id}/products`, product.id), {
+      sellingPrice: nextSellingPrice,
+      monthlyPrices: capMonthMap(nextPrices),
+      monthlyManualCosts: capMonthMap(nextManualCosts),
+      updatedAt: serverTimestamp(),
+    });
+    await writeStoreAuditLog(store, currentUser, {
+      tableName: 'products',
+      recordId: product.id,
+      action: 'UPDATE',
+      summary: `Projeção CMV de "${product.name}" (${patch.applyToAllMonths ? 'todos os meses' : yearMonth}): ${parts.join(' e ')}.`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `stores/${store.id}/products/${product.id}`);
+  }
+}
+
+export async function updateProductMetaFs(
+  store: StoreDoc,
+  currentUser: AuthUser,
+  product: FsProductDoc,
+  patch: {
+    name?: string;
+    category?: string;
+    subcategory?: string;
+    sellingPrice?: number;
+    packagingCost?: number;
+    targetMarginPct?: number;
+    monthlyVolume?: number;
+    recipeId?: string | null;
+  },
+): Promise<void> {
+  const updateData: Record<string, unknown> = {
+    updatedAt: serverTimestamp(),
+  };
+  if (patch.name !== undefined) updateData.name = patch.name.trim().slice(0, 160);
+  if (patch.category !== undefined) updateData.category = patch.category.trim().slice(0, 80);
+  if (patch.subcategory !== undefined) updateData.subcategory = patch.subcategory.trim().slice(0, 80);
+  if (patch.sellingPrice !== undefined) {
+    updateData.sellingPrice = Math.max(0, Number(patch.sellingPrice.toFixed(2)));
+  }
+  if (patch.packagingCost !== undefined) {
+    updateData.packagingCost = Math.max(0, Number(patch.packagingCost.toFixed(2)));
+  }
+  if (patch.targetMarginPct !== undefined) {
+    updateData.targetMarginPct = Math.min(99, Math.max(1, Number(patch.targetMarginPct.toFixed(1))));
+  }
+  if (patch.monthlyVolume !== undefined) {
+    updateData.monthlyVolume = Math.max(0, Math.round(patch.monthlyVolume));
+  }
+  if (patch.recipeId !== undefined) {
+    updateData.recipeId = patch.recipeId || null;
+  }
+
+  try {
+    await updateDoc(doc(db, `stores/${store.id}/products`, product.id), updateData);
+    await writeStoreAuditLog(store, currentUser, {
+      tableName: 'products',
+      recordId: product.id,
+      action: 'UPDATE',
+      summary: `Parâmetros comerciais do produto "${patch.name || product.name}" atualizados.`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `stores/${store.id}/products/${product.id}`);
+  }
+}
+
+export async function createProductFs(
+  store: StoreDoc,
+  currentUser: AuthUser,
+  existingProducts: FsProductDoc[],
+  months: string[],
+  payload: {
+    name: string;
+    sku?: string;
+    category: string;
+    subcategory?: string;
+    recipeId: string | null;
+    sellingPrice: number;
+    initialManualCost: number | null;
+    packagingCost: number;
+    targetMarginPct: number;
+    monthlyVolume: number;
+  },
+): Promise<void> {
+  const id = makeDocId('prd');
+  const sku = (payload.sku?.trim() || `PRD-${String(existingProducts.length + 101)}`).slice(0, 40);
+  const sp = Math.max(0, Number((payload.sellingPrice || 0).toFixed(2)));
+  const monthlyPrices: Record<string, number> = {};
+  const monthlyManualCosts: Record<string, number> = {};
+  const targetMonths = months.length > 0 ? months : MONTHS_12;
+
+  for (const ym of targetMonths) {
+    if (sp > 0) {
+      monthlyPrices[ym] = sp;
+    }
+    if (payload.initialManualCost !== null && payload.initialManualCost > 0) {
+      monthlyManualCosts[ym] = Number(payload.initialManualCost.toFixed(2));
+    }
+  }
+
+  const maxSort = existingProducts.reduce((acc, p) => Math.max(acc, Number(p.sortOrder || 0)), 0);
+  const memberIds = ensureMemberIds(store, currentUser.uid);
+
+  try {
+    await setDoc(doc(db, `stores/${store.id}/products`, id), {
+      id,
+      storeId: store.id,
+      sku,
+      name: payload.name.trim().slice(0, 160),
+      category: (payload.category.trim() || 'Crepes Mega Salgados').slice(0, 80),
+      subcategory: (payload.subcategory?.trim() || '').slice(0, 80),
+      sortOrder: maxSort + 1,
+      recipeId: payload.recipeId || null,
+      sellingPrice: sp,
+      packagingCost: Math.max(0, Number(payload.packagingCost || 0)),
+      targetMarginPct: Math.min(99, Math.max(1, Number(payload.targetMarginPct || 55))),
+      monthlyVolume: Math.max(0, Math.round(payload.monthlyVolume || 0)),
+      monthlyPrices: capMonthMap(monthlyPrices),
+      monthlyManualCosts: capMonthMap(monthlyManualCosts),
+      ownerId: store.ownerId,
+      memberIds,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await writeStoreAuditLog(store, currentUser, {
+      tableName: 'products',
+      recordId: id,
+      action: 'INSERT',
+      summary: `Produto "${payload.name.trim()}" (${sku}) criado em ${payload.category}.`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `stores/${store.id}/products/${id}`);
+  }
+}
+
+export async function deleteProductFs(
+  store: StoreDoc,
+  currentUser: AuthUser,
+  product: FsProductDoc,
+): Promise<void> {
+  try {
+    await deleteDoc(doc(db, `stores/${store.id}/products`, product.id));
+    await writeStoreAuditLog(store, currentUser, {
+      tableName: 'products',
+      recordId: product.id,
+      action: 'DELETE',
+      summary: `Produto "${product.name}" (${product.sku}) removido da loja ${store.name}.`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `stores/${store.id}/products/${product.id}`);
+  }
+}
+
+export async function createRecipeFs(
+  store: StoreDoc,
+  currentUser: AuthUser,
+  existingRecipes: FsRecipeDoc[],
+  payload: {
+    name: string;
+    category: string;
+    subcategory?: string;
+    yieldPortions: number;
+    prepMinutes: number;
+    laborOverhead: number;
+    notes?: string;
+    items: FsRecipeItem[];
+    linkProductId?: string | null;
+  },
+): Promise<string> {
+  const id = makeDocId('rec');
+  const memberIds = ensureMemberIds(store, currentUser.uid);
+  const maxSort = existingRecipes.reduce((acc, r) => Math.max(acc, Number(r.sortOrder || 0)), 0);
+  const cleanItems = sanitizeRecipeItems(payload.items);
+
+  try {
+    await setDoc(doc(db, `stores/${store.id}/recipes`, id), {
+      id,
+      storeId: store.id,
+      name: payload.name.trim().slice(0, 160),
+      category: (payload.category.trim() || 'Crepes Mega Salgados').slice(0, 80),
+      subcategory: (payload.subcategory?.trim() || '').slice(0, 80),
+      sortOrder: maxSort + 1,
+      yieldPortions: Math.max(1, Number(payload.yieldPortions || 1)),
+      prepMinutes: Math.max(0, Number(payload.prepMinutes || 0)),
+      laborOverhead: Math.max(0, Number(payload.laborOverhead || 0)),
+      notes: (payload.notes?.trim() || '').slice(0, 500),
+      items: cleanItems,
+      ownerId: store.ownerId,
+      memberIds,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    if (payload.linkProductId) {
+      await updateDoc(doc(db, `stores/${store.id}/products`, payload.linkProductId), {
+        recipeId: id,
+        packagingCost: 0,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    await writeStoreAuditLog(store, currentUser, {
+      tableName: 'recipes',
+      recordId: id,
+      action: 'INSERT',
+      summary: `Ficha técnica "${payload.name.trim()}" (${cleanItems.length} itens) criada em ${payload.category}.`,
+    });
+
+    return id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `stores/${store.id}/recipes/${id}`);
+  }
+}
+
+export async function updateRecipeFs(
+  store: StoreDoc,
+  currentUser: AuthUser,
+  recipe: FsRecipeDoc,
+  payload: {
+    name: string;
+    category: string;
+    subcategory?: string;
+    yieldPortions: number;
+    prepMinutes: number;
+    laborOverhead: number;
+    notes?: string;
+    items: FsRecipeItem[];
+  },
+): Promise<void> {
+  const cleanItems = sanitizeRecipeItems(payload.items);
+  try {
+    await updateDoc(doc(db, `stores/${store.id}/recipes`, recipe.id), {
+      name: payload.name.trim().slice(0, 160),
+      category: (payload.category.trim() || recipe.category || 'Crepes Mega Salgados').slice(0, 80),
+      subcategory: (payload.subcategory?.trim() || '').slice(0, 80),
+      yieldPortions: Math.max(1, Number(payload.yieldPortions || 1)),
+      prepMinutes: Math.max(0, Number(payload.prepMinutes || 0)),
+      laborOverhead: Math.max(0, Number(payload.laborOverhead || 0)),
+      notes: (payload.notes?.trim() || '').slice(0, 500),
+      items: cleanItems,
+      updatedAt: serverTimestamp(),
+    });
+    await writeStoreAuditLog(store, currentUser, {
+      tableName: 'recipes',
+      recordId: recipe.id,
+      action: 'UPDATE',
+      summary: `Ficha técnica "${payload.name.trim()}" atualizada (${cleanItems.length} ingredientes).`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `stores/${store.id}/recipes/${recipe.id}`);
+  }
+}
+
+export async function deleteRecipeFs(
+  store: StoreDoc,
+  currentUser: AuthUser,
+  recipe: FsRecipeDoc,
+  linkedProducts: FsProductDoc[],
+): Promise<void> {
+  const ops: BatchOp[] = [
+    { type: 'delete', path: `stores/${store.id}/recipes`, id: recipe.id },
+  ];
+  for (const p of linkedProducts) {
+    if (p.recipeId === recipe.id) {
       ops.push({
-        type: 'set',
-        path: 'alerts',
-        id: alertId,
+        type: 'update',
+        path: `stores/${store.id}/products`,
+        id: p.id,
         data: {
-          id: alertId,
-          ingredientId: ingredient.id,
-          ingredientName: ingredient.name.slice(0, 140),
-          sku: ingredient.sku.slice(0, 40),
-          unit: ingredient.unit.slice(0, 20),
-          categoryName: ingredient.categoryName.slice(0, 100),
-          yearMonth,
-          previousPrice: prevPrice,
-          currentPrice: cleanPrice,
-          variationPct,
-          thresholdPct: ingredient.alertThresholdPct,
-          severity,
-          status: 'aberto',
-          notifiedChannels:
-            typeof Notification !== 'undefined' && Notification.permission === 'granted'
-              ? 'app,browser'
-              : 'app',
-          createdByUid: user.uid,
-          ownerId: meta.ownerId,
-          memberIds: meta.memberIds,
-          createdAt: serverTimestamp(),
+          recipeId: null,
           updatedAt: serverTimestamp(),
         },
       });
+    }
+  }
+  await commitChunkedOps(ops, OperationType.DELETE, `stores/${store.id}/recipes/${recipe.id}`);
+  await writeStoreAuditLog(store, currentUser, {
+    tableName: 'recipes',
+    recordId: recipe.id,
+    action: 'DELETE',
+    summary: `Ficha técnica "${recipe.name}" removida da loja ${store.name}.`,
+  });
+}
 
-      if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-        try {
-          new Notification(`CustoBase: Alerta de Margem — ${ingredient.name}`, {
-            body: `Alta de +${variationPct.toFixed(2)}% em ${yearMonth} (limite ${ingredient.alertThresholdPct}%).`,
-          });
-        } catch {
-          // ignore browser notification block
-        }
+export async function syncOfficialMenuCatalogFs(
+  store: StoreDoc,
+  currentUser: AuthUser,
+  existingIngredients: FsIngredientDoc[],
+  existingRecipes: FsRecipeDoc[],
+  existingProducts: FsProductDoc[],
+  mode: 'upgrade_official' | 'merge_missing' | 'replace_all',
+): Promise<{ addedProducts: number; updatedRecipes: number; totalProducts: number }> {
+  const memberIds = ensureMemberIds(store, currentUser.uid);
+
+  // Build ingredient lookup from this store's live ingredients (preserving baseline price)
+  const ingLookup = new Map<string, IngredientLookupEntry>();
+  for (const ing of existingIngredients) {
+    const sortedKeys = Object.keys(ing.prices || {}).sort();
+    const latestPrice = sortedKeys.length > 0 ? ing.prices[sortedKeys[sortedKeys.length - 1]] : null;
+    const baseVal =
+      ing.baseCost !== null && ing.baseCost > 0
+        ? ing.baseCost
+        : latestPrice !== null && latestPrice > 0
+          ? latestPrice
+          : null;
+    const entry: IngredientLookupEntry = {
+      id: ing.id,
+      name: ing.name,
+      unit: ing.unit,
+      baseCost: baseVal,
+    };
+    ingLookup.set(`${ing.categoryName.toLowerCase()}::${ing.name.toLowerCase()}`, entry);
+    ingLookup.set(ing.name.toLowerCase(), entry);
+  }
+
+  const existingRecipeIds = new Set(existingRecipes.map((r) => r.id));
+  const existingProductById = new Map<string, FsProductDoc>();
+  const existingProductByName = new Map<string, FsProductDoc>();
+  for (const p of existingProducts) {
+    existingProductById.set(p.id, p);
+    existingProductByName.set(p.name.trim().toLowerCase(), p);
+  }
+
+  const deleteOps: BatchOp[] = [];
+  const deletedRecipeIds = new Set<string>();
+  const deletedProductIds = new Set<string>();
+
+  const legacyDemoRecipeIds = new Set(['rec_01', 'rec_02', 'rec_03', 'rec_04', 'rec_05', 'rec_06']);
+  const legacyDemoProductIds = new Set(['prd_01', 'prd_02', 'prd_03', 'prd_04', 'prd_05', 'prd_06']);
+
+  if (mode === 'replace_all') {
+    for (const r of existingRecipes) {
+      deleteOps.push({ type: 'delete', path: `stores/${store.id}/recipes`, id: r.id });
+      deletedRecipeIds.add(r.id);
+    }
+    for (const p of existingProducts) {
+      deleteOps.push({ type: 'delete', path: `stores/${store.id}/products`, id: p.id });
+      deletedProductIds.add(p.id);
+    }
+  } else {
+    // Strip old 5-item sample recipes & legacy 6-item demo products while keeping custom user docs
+    for (const r of existingRecipes) {
+      if (legacyDemoRecipeIds.has(r.id)) {
+        deleteOps.push({ type: 'delete', path: `stores/${store.id}/recipes`, id: r.id });
+        deletedRecipeIds.add(r.id);
+      }
+    }
+    for (const p of existingProducts) {
+      if (legacyDemoProductIds.has(p.id)) {
+        deleteOps.push({ type: 'delete', path: `stores/${store.id}/products`, id: p.id });
+        deletedProductIds.add(p.id);
       }
     }
   }
 
-  const logId = makeDocId('log');
-  ops.push({
-    type: 'set',
-    path: 'auditLogs',
-    id: logId,
-    data: {
-      id: logId,
-      tableName: 'ingredients',
-      recordId: ingredient.id,
-      action: 'UPDATE',
-      userId: user.uid,
-      userEmail: user.email,
-      summary: `Cotação ${yearMonth} de "${ingredient.name}" atualizada para R$ ${cleanPrice.toFixed(4).replace('.', ',')}${notes ? ` (${notes.slice(0, 120)})` : ''}.`,
-      ownerId: meta.ownerId,
-      memberIds: meta.memberIds,
-      createdAt: serverTimestamp(),
-    },
-  });
+  const writeOps: BatchOp[] = [];
 
-  await commitChunkedOps(ops, OperationType.WRITE, `ingredients/${ingredient.id}`);
-  return { alertTriggered, variationPct };
-}
+  // Write/update all 149 Official Technical Sheets (rule-safe: update if exists & not deleted, set if new)
+  for (const sheet of OFFICIAL_TECHNICAL_SHEETS) {
+    const items = resolveSheetItems(sheet, ingLookup);
+    const existsAlive = existingRecipeIds.has(sheet.id) && !deletedRecipeIds.has(sheet.id);
 
-export async function createIngredientFs(params: {
-  user: AuthUser;
-  meta: FsWorkspaceMeta;
-  category: CategoryRow;
-  existingCount: number;
-  sku?: string;
-  name: string;
-  unit: string;
-  supplier: string;
-  packageSize: number;
-  alertThresholdPct: number;
-  initialPrice: number;
-  yearMonth: string;
-}): Promise<string> {
-  const { user, meta, category, existingCount } = params;
-  const id = makeDocId('ing');
-  const sku = (params.sku?.trim() || `ING-${String(existingCount + 1).padStart(3, '0')}`).slice(0, 40);
-  const price = Number(params.initialPrice.toFixed(4));
-  if (!(price > 0)) throw new Error('Informe um custo base positivo.');
-
-  const ops: BatchOp[] = [
-    {
-      type: 'set',
-      path: 'ingredients',
-      id,
-      data: {
-        id,
-        sku,
-        name: params.name.trim().slice(0, 140),
-        categoryId: category.id,
-        categoryName: category.name.slice(0, 100),
-        categorySortOrder: category.sort_order,
-        unit: (params.unit || 'kg').trim().slice(0, 20),
-        supplier: (params.supplier || 'Fornecedor Oficial').trim().slice(0, 140),
-        packageSize: Math.max(0.0001, Number(params.packageSize) || 1),
-        baseCost: price,
-        alertThresholdPct: Math.min(500, Math.max(0.5, Number(params.alertThresholdPct) || 5)),
-        prices: { [params.yearMonth]: price },
-        active: true,
-        sortOrder: existingCount + 1,
-        ownerId: meta.ownerId,
-        memberIds: meta.memberIds,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      },
-    },
-    {
-      type: 'set',
-      path: 'auditLogs',
-      id: makeDocId('log'),
-      data: {
-        id: makeDocId('log'),
-        tableName: 'ingredients',
-        recordId: id,
-        action: 'INSERT',
-        userId: user.uid,
-        userEmail: user.email,
-        summary: `Ingrediente "${params.name.trim()}" (${sku}) cadastrado em ${category.name} a R$ ${price.toFixed(2)}.`,
-        ownerId: meta.ownerId,
-        memberIds: meta.memberIds,
-        createdAt: serverTimestamp(),
-      },
-    },
-  ];
-  // Ensure log doc id matches payload.id
-  ops[1].id = String(ops[1].data!.id);
-
-  await commitChunkedOps(ops, OperationType.CREATE, `ingredients/${id}`);
-  return id;
-}
-
-export async function deleteIngredientFs(params: {
-  user: AuthUser;
-  meta: FsWorkspaceMeta;
-  ingredientId: string;
-  ingredientName: string;
-}): Promise<void> {
-  const logId = makeDocId('log');
-  const ops: BatchOp[] = [
-    { type: 'delete', path: 'ingredients', id: params.ingredientId },
-    {
-      type: 'set',
-      path: 'auditLogs',
-      id: logId,
-      data: {
-        id: logId,
-        tableName: 'ingredients',
-        recordId: params.ingredientId,
-        action: 'DELETE',
-        userId: params.user.uid,
-        userEmail: params.user.email,
-        summary: `Ingrediente "${params.ingredientName}" removido definitivamente.`,
-        ownerId: params.meta.ownerId,
-        memberIds: params.meta.memberIds,
-        createdAt: serverTimestamp(),
-      },
-    },
-  ];
-  await commitChunkedOps(ops, OperationType.DELETE, `ingredients/${params.ingredientId}`);
-}
-
-export async function updateProductPriceFs(params: {
-  user: AuthUser;
-  meta: FsWorkspaceMeta;
-  productId: string;
-  productName: string;
-  sellingPrice: number;
-}): Promise<void> {
-  const price = Number(params.sellingPrice.toFixed(2));
-  if (!(price > 0)) throw new Error('O preço de venda deve ser positivo.');
-  const logId = makeDocId('log');
-  const ops: BatchOp[] = [
-    {
-      type: 'update',
-      path: 'products',
-      id: params.productId,
-      data: {
-        sellingPrice: price,
-        updatedAt: serverTimestamp(),
-      },
-    },
-    {
-      type: 'set',
-      path: 'auditLogs',
-      id: logId,
-      data: {
-        id: logId,
-        tableName: 'products',
-        recordId: params.productId,
-        action: 'UPDATE',
-        userId: params.user.uid,
-        userEmail: params.user.email,
-        summary: `Preço de venda de "${params.productName}" ajustado para R$ ${price.toFixed(2)}.`,
-        ownerId: params.meta.ownerId,
-        memberIds: params.meta.memberIds,
-        createdAt: serverTimestamp(),
-      },
-    },
-  ];
-  await commitChunkedOps(ops, OperationType.UPDATE, `products/${params.productId}`);
-}
-
-export async function updateAlertStatusFs(params: {
-  user: AuthUser;
-  meta: FsWorkspaceMeta;
-  alertId: string;
-  ingredientName: string;
-  status: 'reconhecido' | 'resolvido';
-}): Promise<void> {
-  const logId = makeDocId('log');
-  const ops: BatchOp[] = [
-    {
-      type: 'update',
-      path: 'alerts',
-      id: params.alertId,
-      data: {
-        status: params.status,
-        updatedAt: serverTimestamp(),
-      },
-    },
-    {
-      type: 'set',
-      path: 'auditLogs',
-      id: logId,
-      data: {
-        id: logId,
-        tableName: 'alerts',
-        recordId: params.alertId,
-        action: 'UPDATE',
-        userId: params.user.uid,
-        userEmail: params.user.email,
-        summary: `Alerta de "${params.ingredientName}" alterado para status "${params.status}".`,
-        ownerId: params.meta.ownerId,
-        memberIds: params.meta.memberIds,
-        createdAt: serverTimestamp(),
-      },
-    },
-  ];
-  await commitChunkedOps(ops, OperationType.UPDATE, `alerts/${params.alertId}`);
-}
-
-export async function updateCategoryThresholdFs(params: {
-  user: AuthUser;
-  meta: FsWorkspaceMeta;
-  category: CategoryRow;
-  alertThresholdPct: number;
-  ingredients: FsIngredientDoc[];
-}): Promise<void> {
-  const threshold = Math.min(500, Math.max(0.5, Number(params.alertThresholdPct.toFixed(2))));
-  const logId = makeDocId('log');
-  const ops: BatchOp[] = [
-    {
-      type: 'update',
-      path: 'categories',
-      id: params.category.id,
-      data: {
-        alertThresholdPct: threshold,
-        updatedAt: serverTimestamp(),
-      },
-    },
-  ];
-
-  for (const ing of params.ingredients) {
-    if (ing.categoryId === params.category.id) {
-      ops.push({
+    if (existsAlive) {
+      if (mode === 'merge_missing') continue;
+      writeOps.push({
         type: 'update',
-        path: 'ingredients',
-        id: ing.id,
+        path: `stores/${store.id}/recipes`,
+        id: sheet.id,
         data: {
-          alertThresholdPct: threshold,
+          name: sheet.name,
+          category: sheet.category,
+          subcategory: sheet.subcategory,
+          sortOrder: sheet.sortOrder,
+          yieldPortions: sheet.yieldPortions,
+          prepMinutes: sheet.prepMinutes,
+          laborOverhead: sheet.laborOverhead,
+          notes: 'Ficha técnica unitária (1 unidade) — base oficial sincronizada com custos',
+          items,
+          updatedAt: serverTimestamp(),
+        },
+      });
+    } else {
+      writeOps.push({
+        type: 'set',
+        path: `stores/${store.id}/recipes`,
+        id: sheet.id,
+        data: {
+          id: sheet.id,
+          storeId: store.id,
+          name: sheet.name,
+          category: sheet.category,
+          subcategory: sheet.subcategory,
+          sortOrder: sheet.sortOrder,
+          yieldPortions: sheet.yieldPortions,
+          prepMinutes: sheet.prepMinutes,
+          laborOverhead: sheet.laborOverhead,
+          notes: 'Ficha técnica unitária (1 unidade) — base oficial sincronizada com custos',
+          items,
+          ownerId: store.ownerId,
+          memberIds,
+          createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         },
       });
     }
   }
 
-  ops.push({
-    type: 'set',
-    path: 'auditLogs',
-    id: logId,
-    data: {
-      id: logId,
-      tableName: 'categories',
-      recordId: params.category.id,
-      action: 'UPDATE',
-      userId: params.user.uid,
-      userEmail: params.user.email,
-      summary: `Margem de alerta da categoria "${params.category.name}" e seus insumos definida em ${threshold}%.`,
-      ownerId: params.meta.ownerId,
-      memberIds: params.meta.memberIds,
-      createdAt: serverTimestamp(),
-    },
+  let addedProducts = 0;
+
+  for (const seed of OFFICIAL_MENU_PRODUCTS) {
+    const prevById = existingProductById.get(seed.id);
+    const prevByName = existingProductByName.get(seed.name.trim().toLowerCase());
+    const prev = prevById || prevByName;
+    const existsAliveById = Boolean(prevById && !deletedProductIds.has(seed.id));
+
+    if (existsAliveById && prevById) {
+      // Update metadata, official sheet link & zero out duplicate packaging on sheet-linked products
+      // while preserving 100% of any prices/manual costs/volumes already entered by the user
+      writeOps.push({
+        type: 'update',
+        path: `stores/${store.id}/products`,
+        id: seed.id,
+        data: {
+          name: seed.name,
+          category: seed.category,
+          subcategory: seed.subcategory,
+          sortOrder: seed.sortOrder,
+          recipeId: seed.recipeId ?? prevById.recipeId ?? null,
+          packagingCost: seed.recipeId ? 0 : prevById.packagingCost,
+          updatedAt: serverTimestamp(),
+        },
+      });
+      continue;
+    }
+
+    if (mode === 'merge_missing' && prevByName && !deletedProductIds.has(prevByName.id)) {
+      writeOps.push({
+        type: 'update',
+        path: `stores/${store.id}/products`,
+        id: prevByName.id,
+        data: {
+          category: seed.category,
+          subcategory: seed.subcategory,
+          sortOrder: seed.sortOrder,
+          recipeId: seed.recipeId ?? prevByName.recipeId ?? null,
+          packagingCost: seed.recipeId ? 0 : prevByName.packagingCost,
+          updatedAt: serverTimestamp(),
+        },
+      });
+      continue;
+    }
+
+    const monthlyPrices: Record<string, number> =
+      prev && Object.keys(prev.monthlyPrices || {}).length > 0
+        ? capMonthMap(prev.monthlyPrices)
+        : {};
+    if (Object.keys(monthlyPrices).length === 0 && seed.starterSellingPrice > 0) {
+      MONTHS_12.forEach((ym, mIdx) => {
+        const factor = mIdx < 6 ? 0.94 : mIdx < 10 ? 0.97 : 1;
+        monthlyPrices[ym] = Number((seed.starterSellingPrice * factor).toFixed(2));
+      });
+    }
+
+    const monthlyManualCosts =
+      prev && Object.keys(prev.monthlyManualCosts || {}).length > 0
+        ? capMonthMap(prev.monthlyManualCosts)
+        : {};
+
+    const sellingPrice =
+      prev && prev.sellingPrice > 0 ? prev.sellingPrice : seed.starterSellingPrice;
+
+    writeOps.push({
+      type: 'set',
+      path: `stores/${store.id}/products`,
+      id: seed.id,
+      data: {
+        id: seed.id,
+        storeId: store.id,
+        sku: seed.sku,
+        name: seed.name,
+        category: seed.category,
+        subcategory: seed.subcategory,
+        sortOrder: seed.sortOrder,
+        recipeId: seed.recipeId,
+        sellingPrice,
+        packagingCost: seed.recipeId ? 0 : prev ? prev.packagingCost : seed.packagingCost,
+        targetMarginPct: prev ? prev.targetMarginPct : seed.targetMarginPct,
+        monthlyVolume: prev ? prev.monthlyVolume : seed.monthlyVolume,
+        monthlyPrices,
+        monthlyManualCosts,
+        ownerId: store.ownerId,
+        memberIds,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      },
+    });
+    addedProducts++;
+  }
+
+  if (deleteOps.length > 0) {
+    await commitChunkedOps(deleteOps, OperationType.DELETE, `stores/${store.id}/menu-sync-clear`);
+  }
+  if (writeOps.length > 0) {
+    await commitChunkedOps(writeOps, OperationType.WRITE, `stores/${store.id}/menu-sync-write`);
+  }
+
+  await writeStoreAuditLog(store, currentUser, {
+    tableName: 'recipes',
+    recordId: store.id,
+    action: 'SEED',
+    summary:
+      mode === 'replace_all'
+        ? `Base oficial de Receitas e CMV carregada em "${store.name}": ${OFFICIAL_TECHNICAL_SHEETS.length} fichas técnicas unitárias e ${OFFICIAL_MENU_PRODUCTS.length} produtos.`
+        : `Base oficial de fichas técnicas sincronizada em "${store.name}": ${OFFICIAL_TECHNICAL_SHEETS.length} fichas unitárias (1 un) vinculadas a ${OFFICIAL_MENU_PRODUCTS.length} produtos.`,
   });
 
-  await commitChunkedOps(ops, OperationType.UPDATE, `categories/${params.category.id}`);
+  return {
+    addedProducts,
+    updatedRecipes: OFFICIAL_TECHNICAL_SHEETS.length,
+    totalProducts: OFFICIAL_MENU_PRODUCTS.length,
+  };
 }
 
-export async function createTransactionFs(params: {
-  user: AuthUser;
-  meta: FsWorkspaceMeta;
-  transactionDate: string;
-  category: CategoryRow;
-  type: 'compra' | 'ajuste' | 'receita';
-  quantity: number;
-  unitAmount: number;
-  notes: string;
-}): Promise<void> {
-  const qty = Number(params.quantity);
-  const unitAmt = Number(params.unitAmount);
-  if (!(qty > 0) || !(unitAmt > 0)) {
-    throw new Error('Quantidade e valor unitário devem ser maiores que zero.');
-  }
-  const totalAmount = Number((qty * unitAmt).toFixed(2));
-  const txId = makeDocId('tx');
-  const logId = makeDocId('log');
+// ============================================================================
+// 6. SHEETS IMPORT, OFFICIAL RESET & BACKUP/RESTORE (PER STORE)
+// ============================================================================
 
-  const ops: BatchOp[] = [
-    {
-      type: 'set',
-      path: 'transactions',
-      id: txId,
-      data: {
-        id: txId,
-        transactionDate: params.transactionDate,
-        categoryId: params.category.id,
-        categoryName: params.category.name.slice(0, 100),
-        ingredientId: null,
-        ingredientName: null,
-        userId: params.user.uid,
-        userName: params.user.name.slice(0, 120),
-        type: params.type,
-        quantity: qty,
-        unitAmount: unitAmt,
-        totalAmount,
-        notes: (params.notes || '').trim().slice(0, 300),
-        ownerId: params.meta.ownerId,
-        memberIds: params.meta.memberIds,
-        createdAt: serverTimestamp(),
-      },
-    },
-    {
-      type: 'set',
-      path: 'auditLogs',
-      id: logId,
-      data: {
-        id: logId,
-        tableName: 'transactions',
-        recordId: txId,
-        action: 'INSERT',
-        userId: params.user.uid,
-        userEmail: params.user.email,
-        summary: `Transação (${params.type}) em ${params.category.name} no valor total de R$ ${totalAmount.toFixed(2)}.`,
-        ownerId: params.meta.ownerId,
-        memberIds: params.meta.memberIds,
-        createdAt: serverTimestamp(),
-      },
-    },
-  ];
-  await commitChunkedOps(ops, OperationType.CREATE, `transactions/${txId}`);
-}
-
-export async function importSheetBatchFs(params: {
-  user: AuthUser;
-  meta: FsWorkspaceMeta;
-  sourceLabel: string;
-  replaceExisting: boolean;
-  existingCategories: CategoryRow[];
-  existingIngredients: FsIngredientDoc[];
-  existingProducts: FsProductDoc[];
-  ingredients: ParsedImportIngredient[];
-  products: ParsedImportProduct[];
-}): Promise<{
-  importedIngredients: number;
-  importedQuotes: number;
-  importedProducts: number;
-  alertsCreated: number;
-}> {
-  const { user, meta, replaceExisting } = params;
+export async function importSpreadsheetRowsFs(
+  store: StoreDoc,
+  currentUser: AuthUser,
+  existingCategories: CategoryRow[],
+  existingIngredients: FsIngredientDoc[],
+  existingProducts: FsProductDoc[],
+  payload: {
+    sourceLabel: string;
+    ingredients: ParsedImportIngredient[];
+    products: ParsedImportProduct[];
+  },
+): Promise<{ importedIngredients: number; updatedIngredients: number; importedProducts: number }> {
+  const memberIds = ensureMemberIds(store, currentUser.uid);
   const ops: BatchOp[] = [];
 
-  if (replaceExisting && user.role === 'admin') {
-    for (const ing of params.existingIngredients) {
-      ops.push({ type: 'delete', path: 'ingredients', id: ing.id });
-    }
-    if (ops.length > 0) {
-      await commitChunkedOps(ops, OperationType.DELETE, 'ingredients');
-      ops.length = 0;
-    }
+  const catByName = new Map<string, CategoryRow>();
+  for (const c of existingCategories) {
+    catByName.set(c.name.trim().toLowerCase(), c);
   }
-
-  const catByLower = new Map<string, CategoryRow>();
-  let maxCatSort = 0;
-  for (const c of params.existingCategories) {
-    catByLower.set(c.name.toLowerCase(), c);
-    if (c.sort_order > maxCatSort) maxCatSort = c.sort_order;
-  }
+  let nextCatOrder = existingCategories.length + 1;
 
   const ingByKey = new Map<string, FsIngredientDoc>();
-  let maxIngSort = 0;
-  if (!replaceExisting) {
-    for (const ing of params.existingIngredients) {
-      ingByKey.set(`${ing.categoryName.toLowerCase()}::${ing.name.toLowerCase()}`, ing);
-      if (ing.sortOrder > maxIngSort) maxIngSort = ing.sortOrder;
-    }
+  for (const ing of existingIngredients) {
+    ingByKey.set(`${ing.categoryName.toLowerCase()}::${ing.name.toLowerCase()}`, ing);
+    ingByKey.set(ing.name.toLowerCase(), ing);
   }
 
   let importedIngredients = 0;
-  let importedQuotes = 0;
-  let alertsCreated = 0;
+  let updatedIngredients = 0;
+  let sortCounter = existingIngredients.length + 1;
 
-  for (let i = 0; i < params.ingredients.length; i++) {
-    const item = params.ingredients[i];
-    const catName = (item.category || 'Ingredientes Oficiais').trim().slice(0, 100);
-    let cat = catByLower.get(catName.toLowerCase());
+  for (const item of payload.ingredients) {
+    const cleanCatName = (item.category || 'Ingredientes Oficiais').trim().slice(0, 100);
+    const catKey = cleanCatName.toLowerCase();
+    let cat = catByName.get(catKey);
     if (!cat) {
-      maxCatSort += 1;
-      const newCatId = makeDocId('cat');
+      const catId = makeDocId('cat');
       cat = {
-        id: newCatId,
-        name: catName,
-        description: 'Categoria importada de planilha externa',
+        id: catId,
+        storeId: store.id,
+        name: cleanCatName,
+        description: `Categoria importada via ${payload.sourceLabel}`,
         alert_threshold_pct: 5,
-        sort_order: maxCatSort,
+        sort_order: nextCatOrder++,
       };
-      catByLower.set(catName.toLowerCase(), cat);
+      catByName.set(catKey, cat);
       ops.push({
         type: 'set',
-        path: 'categories',
-        id: newCatId,
+        path: `stores/${store.id}/categories`,
+        id: catId,
         data: {
-          id: newCatId,
+          id: catId,
+          storeId: store.id,
           name: cat.name,
           description: cat.description,
           alertThresholdPct: cat.alert_threshold_pct,
           sortOrder: cat.sort_order,
-          ownerId: meta.ownerId,
-          memberIds: meta.memberIds,
+          ownerId: store.ownerId,
+          memberIds,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         },
       });
     }
 
-    const validPrices: Record<string, number> = {};
-    for (const [ym, val] of Object.entries(item.prices || {})) {
-      if (/^20[2-9]\d-(0[1-9]|1[0-2])$/.test(ym) && Number(val) > 0) {
-        validPrices[ym] = Number(Number(val).toFixed(4));
-      }
-    }
-    const priceKeys = Object.keys(validPrices).sort();
-    importedQuotes += priceKeys.length;
-    const latestPrice = priceKeys.length > 0 ? validPrices[priceKeys[priceKeys.length - 1]] : null;
+    const existing =
+      ingByKey.get(`${cat.name.toLowerCase()}::${item.name.trim().toLowerCase()}`) ||
+      ingByKey.get(item.name.trim().toLowerCase());
 
-    const existing = ingByKey.get(`${cat.name.toLowerCase()}::${item.name.trim().toLowerCase()}`);
+    const mergedPrices = capMonthMap({
+      ...(existing?.prices || {}),
+      ...(item.prices || {}),
+    });
+    const latestKey = Object.keys(mergedPrices).sort().pop();
+    const latestPrice = latestKey ? mergedPrices[latestKey] : null;
+
     if (existing) {
-      const mergedPrices = { ...(existing.prices || {}), ...validPrices };
       ops.push({
         type: 'update',
-        path: 'ingredients',
+        path: `stores/${store.id}/ingredients`,
         id: existing.id,
         data: {
           prices: mergedPrices,
           baseCost: latestPrice ?? existing.baseCost,
+          supplier: (item.supplier || existing.supplier || 'Planilha Importada').slice(0, 140),
+          unit: (item.unit || existing.unit || 'kg').slice(0, 20),
           updatedAt: serverTimestamp(),
         },
       });
-      importedIngredients += 1;
-
-      if (priceKeys.length > 0) {
-        const ym = priceKeys[priceKeys.length - 1];
-        const prevYm = previousYearMonth(ym);
-        const prevVal = mergedPrices[prevYm];
-        const curVal = mergedPrices[ym];
-        if (prevVal > 0 && curVal > 0) {
-          const vPct = Number((((curVal - prevVal) / prevVal) * 100).toFixed(2));
-          if (vPct > existing.alertThresholdPct) {
-            alertsCreated += 1;
-            const alertId = makeDocId('alr');
-            ops.push({
-              type: 'set',
-              path: 'alerts',
-              id: alertId,
-              data: {
-                id: alertId,
-                ingredientId: existing.id,
-                ingredientName: existing.name.slice(0, 140),
-                sku: existing.sku.slice(0, 40),
-                unit: existing.unit.slice(0, 20),
-                categoryName: existing.categoryName.slice(0, 100),
-                yearMonth: ym,
-                previousPrice: prevVal,
-                currentPrice: curVal,
-                variationPct: vPct,
-                thresholdPct: existing.alertThresholdPct,
-                severity: vPct > existing.alertThresholdPct * 1.5 ? 'critico' : 'aviso',
-                status: 'aberto',
-                notifiedChannels: 'app,import',
-                createdByUid: user.uid,
-                ownerId: meta.ownerId,
-                memberIds: meta.memberIds,
-                createdAt: serverTimestamp(),
-                updatedAt: serverTimestamp(),
-              },
-            });
-          }
-        }
-      }
+      updatedIngredients++;
     } else {
-      maxIngSort += 1;
-      const newIngId = makeDocId('ing');
-      const sku = (item.sku?.trim() || `IMP-${String(maxIngSort).padStart(3, '0')}`).slice(0, 40);
+      const ingId = makeDocId('ing');
+      const sku = (item.sku?.trim() || `IMP-${String(sortCounter).padStart(3, '0')}`).slice(0, 40);
       ops.push({
         type: 'set',
-        path: 'ingredients',
-        id: newIngId,
+        path: `stores/${store.id}/ingredients`,
+        id: ingId,
         data: {
-          id: newIngId,
+          id: ingId,
+          storeId: store.id,
           sku,
           name: item.name.trim().slice(0, 140),
           categoryId: cat.id,
-          categoryName: cat.name.slice(0, 100),
+          categoryName: cat.name,
           categorySortOrder: cat.sort_order,
-          unit: (item.unit || 'kg').trim().slice(0, 20),
-          supplier: (item.supplier || 'Planilha Oficial').trim().slice(0, 140),
-          packageSize: Math.max(0.0001, Number(item.packageSize) || 1),
+          unit: (item.unit || 'kg').slice(0, 20),
+          supplier: (item.supplier || 'Planilha Importada').slice(0, 140),
+          packageSize: Math.max(0.01, Number(item.packageSize || 1)),
           baseCost: latestPrice,
-          alertThresholdPct: Math.min(500, Math.max(0.5, Number(item.alertThresholdPct) || 5)),
-          prices: validPrices,
+          alertThresholdPct: Math.min(500, Math.max(0.5, Number(item.alertThresholdPct || cat.alert_threshold_pct || 5))),
+          prices: mergedPrices,
           active: true,
-          sortOrder: maxIngSort,
-          ownerId: meta.ownerId,
-          memberIds: meta.memberIds,
+          sortOrder: sortCounter++,
+          ownerId: store.ownerId,
+          memberIds,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         },
       });
-      importedIngredients += 1;
+      importedIngredients++;
     }
   }
 
   let importedProducts = 0;
-  const prodByName = new Map<string, FsProductDoc>();
-  for (const p of params.existingProducts) prodByName.set(p.name.toLowerCase(), p);
-
-  for (const p of params.products) {
-    if (!(p.sellingPrice > 0)) continue;
-    const existing = prodByName.get(p.name.trim().toLowerCase());
-    if (existing) {
+  const prodByName = new Map(existingProducts.map((p) => [p.name.trim().toLowerCase(), p]));
+  for (const p of payload.products) {
+    if (p.sellingPrice <= 0) continue;
+    const found = prodByName.get(p.name.trim().toLowerCase());
+    if (found) {
       ops.push({
         type: 'update',
-        path: 'products',
-        id: existing.id,
+        path: `stores/${store.id}/products`,
+        id: found.id,
         data: {
           sellingPrice: Number(p.sellingPrice.toFixed(2)),
           updatedAt: serverTimestamp(),
         },
       });
     } else {
-      const pid = makeDocId('prd');
+      const id = makeDocId('prd');
+      const monthlyPrices: Record<string, number> = {};
+      MONTHS_12.forEach((ym) => {
+        monthlyPrices[ym] = Number(p.sellingPrice.toFixed(2));
+      });
       ops.push({
         type: 'set',
-        path: 'products',
-        id: pid,
+        path: `stores/${store.id}/products`,
+        id,
         data: {
-          id: pid,
-          sku: (p.sku || `PRD-${String(params.existingProducts.length + importedProducts + 1).padStart(3, '0')}`).slice(0, 40),
+          id,
+          storeId: store.id,
+          sku: (p.sku?.trim() || `PRD-${String(existingProducts.length + importedProducts + 101)}`).slice(0, 40),
           name: p.name.trim().slice(0, 160),
+          category: inferLegacyProductCategory(p.name.trim()).slice(0, 80),
+          subcategory: '',
+          sortOrder: existingProducts.length + importedProducts + 1,
           recipeId: null,
           sellingPrice: Number(p.sellingPrice.toFixed(2)),
-          packagingCost: Math.max(0, Number(p.packagingCost) || 0),
-          targetMarginPct: Math.min(95, Math.max(5, Number(p.targetMarginPct) || 55)),
+          packagingCost: Math.max(0, Number(p.packagingCost || 0)),
+          targetMarginPct: Math.min(99, Math.max(1, Number(p.targetMarginPct || 55))),
           monthlyVolume: 100,
-          ownerId: meta.ownerId,
-          memberIds: meta.memberIds,
+          monthlyPrices,
+          monthlyManualCosts: {},
+          ownerId: store.ownerId,
+          memberIds,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         },
       });
+      importedProducts++;
     }
-    importedProducts += 1;
   }
 
-  const logId = makeDocId('log');
-  ops.push({
-    type: 'set',
-    path: 'auditLogs',
-    id: logId,
-    data: {
-      id: logId,
-      tableName: 'ingredients',
-      recordId: null,
-      action: 'IMPORT',
-      userId: user.uid,
-      userEmail: user.email,
-      summary: `Importação "${params.sourceLabel.slice(0, 120)}": ${importedIngredients} ingredientes, ${importedQuotes} cotações, ${alertsCreated} alertas.`,
-      ownerId: meta.ownerId,
-      memberIds: meta.memberIds,
-      createdAt: serverTimestamp(),
-    },
+  if (ops.length > 0) {
+    await commitChunkedOps(ops, OperationType.WRITE, `stores/${store.id}/import`);
+  }
+  await writeStoreAuditLog(store, currentUser, {
+    tableName: 'ingredients',
+    recordId: store.id,
+    action: 'IMPORT',
+    summary: `Importação (${payload.sourceLabel}): ${importedIngredients} novos insumos, ${updatedIngredients} atualizados e ${importedProducts} novos produtos.`,
   });
 
-  await commitChunkedOps(ops, OperationType.WRITE, 'importSheetBatch');
-  return { importedIngredients, importedQuotes, importedProducts, alertsCreated };
+  return { importedIngredients, updatedIngredients, importedProducts };
 }
 
-export async function buildWorkspaceSnapshot(data: WorkspaceCollections): Promise<{
-  filename: string;
-  serialized: string;
-  sizeBytes: number;
-  checksum: string;
-  snapshot: Record<string, unknown>;
-}> {
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-  const filename = `CustoBase_Backup_${stamp}.json`;
-  const snapshot = {
-    version: '2.0-firestore',
-    exportedAt: new Date().toISOString(),
-    categories: data.categories.map((c) => ({
-      id: c.id,
-      name: c.name,
-      description: c.description,
-      alertThresholdPct: c.alert_threshold_pct,
-      sortOrder: c.sort_order,
-    })),
-    ingredients: data.ingredients.map((i) => ({
-      id: i.id,
-      sku: i.sku,
-      name: i.name,
-      categoryId: i.categoryId,
-      categoryName: i.categoryName,
-      categorySortOrder: i.categorySortOrder,
-      unit: i.unit,
-      supplier: i.supplier,
-      packageSize: i.packageSize,
-      baseCost: i.baseCost,
-      alertThresholdPct: i.alertThresholdPct,
-      prices: i.prices,
-      active: i.active,
-      sortOrder: i.sortOrder,
-    })),
-    recipes: data.recipes.map((r) => ({
-      id: r.id,
-      name: r.name,
-      category: r.category,
-      yieldPortions: r.yieldPortions,
-      prepMinutes: r.prepMinutes,
-      laborOverhead: r.laborOverhead,
-      notes: r.notes,
-      items: r.items,
-    })),
-    products: data.products.map((p) => ({
-      id: p.id,
-      sku: p.sku,
-      name: p.name,
-      recipeId: p.recipeId,
-      sellingPrice: p.sellingPrice,
-      packagingCost: p.packagingCost,
-      targetMarginPct: p.targetMarginPct,
-      monthlyVolume: p.monthlyVolume,
-    })),
-  };
-  const serialized = JSON.stringify(snapshot, null, 2);
-  const sizeBytes = new Blob([serialized]).size;
-  const checksum = await sha256HexBrowser(serialized);
-  return { filename, serialized, sizeBytes, checksum, snapshot };
-}
-
-export async function recordBackupFs(params: {
-  user: AuthUser;
-  meta: FsWorkspaceMeta;
-  destination: 'google_drive' | 'json_snapshot';
-  filename: string;
-  sizeBytes: number;
-  driveFileId: string | null;
-  checksumSha256: string;
-}): Promise<void> {
-  const bkpId = makeDocId('bkp');
-  const logId = makeDocId('log');
-  const ops: BatchOp[] = [
-    {
-      type: 'set',
-      path: 'backupHistory',
-      id: bkpId,
-      data: {
-        id: bkpId,
-        destination: params.destination,
-        filename: params.filename.slice(0, 160),
-        sizeBytes: Math.max(0, Math.round(params.sizeBytes)),
-        driveFileId: params.driveFileId ? params.driveFileId.slice(0, 160) : null,
-        checksumSha256: params.checksumSha256.slice(0, 128),
-        createdByUid: params.user.uid,
-        createdByEmail: params.user.email,
-        ownerId: params.meta.ownerId,
-        memberIds: params.meta.memberIds,
-        createdAt: serverTimestamp(),
-      },
-    },
-    {
-      type: 'set',
-      path: 'auditLogs',
-      id: logId,
-      data: {
-        id: logId,
-        tableName: 'backupHistory',
-        recordId: bkpId,
-        action: 'BACKUP',
-        userId: params.user.uid,
-        userEmail: params.user.email,
-        summary: `Backup (${params.destination}) "${params.filename}" salvo (${(params.sizeBytes / 1024).toFixed(1)} KB).`,
-        ownerId: params.meta.ownerId,
-        memberIds: params.meta.memberIds,
-        createdAt: serverTimestamp(),
-      },
-    },
+export async function resetStoreToOfficialSeedFs(
+  store: StoreDoc,
+  currentUser: AuthUser,
+  collections: StoreCollections,
+): Promise<void> {
+  const memberIds = ensureMemberIds(store, currentUser.uid);
+  const deleteOps: BatchOp[] = [
+    ...collections.categories.map((c) => ({ type: 'delete' as const, path: `stores/${store.id}/categories`, id: c.id })),
+    ...collections.ingredients.map((i) => ({ type: 'delete' as const, path: `stores/${store.id}/ingredients`, id: i.id })),
+    ...collections.recipes.map((r) => ({ type: 'delete' as const, path: `stores/${store.id}/recipes`, id: r.id })),
+    ...collections.products.map((p) => ({ type: 'delete' as const, path: `stores/${store.id}/products`, id: p.id })),
   ];
-  await commitChunkedOps(ops, OperationType.CREATE, `backupHistory/${bkpId}`);
+  if (deleteOps.length > 0) {
+    await commitChunkedOps(deleteOps, OperationType.DELETE, `stores/${store.id}/reset`);
+  }
+  const seedOps = buildOfficialSeedOps(store.id, store.ownerId, memberIds);
+  await commitChunkedOps(seedOps, OperationType.WRITE, `stores/${store.id}/seed`);
+  await writeStoreAuditLog(store, currentUser, {
+    tableName: 'stores',
+    recordId: store.id,
+    action: 'SEED',
+    summary: `Base da loja "${store.name}" restaurada para o catálogo oficial (10 categorias, 114 ingredientes, ${OFFICIAL_TECHNICAL_SHEETS.length} fichas técnicas unitárias e ${OFFICIAL_MENU_PRODUCTS.length} produtos).`,
+  });
 }
 
-export async function restoreSnapshotBatchFs(params: {
-  user: AuthUser;
-  meta: FsWorkspaceMeta;
-  current: WorkspaceCollections;
-  snapshot: Record<string, unknown>;
-}): Promise<{ restoredIngredients: number; restoredQuotations: number }> {
-  const { user, meta, current, snapshot } = params;
-  const rawCats = Array.isArray(snapshot.categories) ? (snapshot.categories as Record<string, unknown>[]) : [];
-  const rawIngs = Array.isArray(snapshot.ingredients) ? (snapshot.ingredients as Record<string, unknown>[]) : [];
-  const rawRecs = Array.isArray(snapshot.recipes) ? (snapshot.recipes as Record<string, unknown>[]) : [];
-  const rawProds = Array.isArray(snapshot.products) ? (snapshot.products as Record<string, unknown>[]) : [];
+export async function recordBackupFs(
+  store: StoreDoc,
+  currentUser: AuthUser,
+  payload: {
+    destination: 'google_drive' | 'json_snapshot';
+    filename: string;
+    jsonContent: string;
+    driveFileId: string | null;
+  },
+): Promise<void> {
+  const id = makeDocId('bkp');
+  const memberIds = ensureMemberIds(store, currentUser.uid);
+  const checksum = await sha256HexBrowser(payload.jsonContent);
+  const sizeBytes = new Blob([payload.jsonContent]).size;
 
-  if (rawCats.length === 0 && rawIngs.length === 0) {
-    throw new Error('Arquivo de backup inválido: categorias ou ingredientes não encontrados.');
+  try {
+    await setDoc(doc(db, `stores/${store.id}/backupHistory`, id), {
+      id,
+      storeId: store.id,
+      destination: payload.destination,
+      filename: payload.filename.slice(0, 160),
+      sizeBytes,
+      driveFileId: payload.driveFileId ? payload.driveFileId.slice(0, 160) : null,
+      checksumSha256: checksum.slice(0, 128),
+      createdByUid: currentUser.uid,
+      createdByEmail: getSessionEmail(currentUser.email).slice(0, 200),
+      ownerId: store.ownerId,
+      memberIds,
+      createdAt: serverTimestamp(),
+    });
+    await writeStoreAuditLog(store, currentUser, {
+      tableName: 'backupHistory',
+      recordId: id,
+      action: 'BACKUP',
+      summary: `Backup (${payload.destination === 'google_drive' ? 'Google Drive' : 'JSON local'}) salvo: ${payload.filename}.`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `stores/${store.id}/backupHistory/${id}`);
+  }
+}
+
+export async function restoreSnapshotFs(
+  store: StoreDoc,
+  currentUser: AuthUser,
+  existing: StoreCollections,
+  snapshot: Record<string, unknown>,
+): Promise<{ categories: number; ingredients: number; recipes: number; products: number }> {
+  const memberIds = ensureMemberIds(store, currentUser.uid);
+  const cats = Array.isArray(snapshot.categories) ? (snapshot.categories as Record<string, unknown>[]) : [];
+  const ings = Array.isArray(snapshot.ingredients) ? (snapshot.ingredients as Record<string, unknown>[]) : [];
+  const recs = Array.isArray(snapshot.recipes) ? (snapshot.recipes as Record<string, unknown>[]) : [];
+  const prods = Array.isArray(snapshot.products) ? (snapshot.products as Record<string, unknown>[]) : [];
+
+  if (cats.length === 0 && ings.length === 0) {
+    throw new Error('Arquivo de backup inválido: nenhuma categoria ou ingrediente encontrado.');
   }
 
-  // Step 1: Delete existing catalog docs so restored docs cleanly hit `allow create`
-  const deleteOps: BatchOp[] = [];
-  for (const c of current.categories) deleteOps.push({ type: 'delete', path: 'categories', id: c.id });
-  for (const i of current.ingredients) deleteOps.push({ type: 'delete', path: 'ingredients', id: i.id });
-  for (const r of current.recipes) deleteOps.push({ type: 'delete', path: 'recipes', id: r.id });
-  for (const p of current.products) deleteOps.push({ type: 'delete', path: 'products', id: p.id });
+  const deleteOps: BatchOp[] = [
+    ...existing.categories.map((c) => ({ type: 'delete' as const, path: `stores/${store.id}/categories`, id: c.id })),
+    ...existing.ingredients.map((i) => ({ type: 'delete' as const, path: `stores/${store.id}/ingredients`, id: i.id })),
+    ...existing.recipes.map((r) => ({ type: 'delete' as const, path: `stores/${store.id}/recipes`, id: r.id })),
+    ...existing.products.map((p) => ({ type: 'delete' as const, path: `stores/${store.id}/products`, id: p.id })),
+  ];
   if (deleteOps.length > 0) {
-    await commitChunkedOps(deleteOps, OperationType.DELETE, 'restoreCleanup');
+    await commitChunkedOps(deleteOps, OperationType.DELETE, `stores/${store.id}/restore`);
   }
 
-  // Step 2: Recreate normalized docs from snapshot
-  const writeOps: BatchOp[] = [];
-  let restoredQuotations = 0;
-
-  for (let idx = 0; idx < rawCats.length; idx++) {
-    const c = rawCats[idx];
-    const id = sanitizeId(String(c.id || `cat_${idx + 1}`), 'cat');
-    writeOps.push({
+  const ops: BatchOp[] = [];
+  for (const c of cats) {
+    const id = sanitizeId(String(c.id || ''), 'cat');
+    ops.push({
       type: 'set',
-      path: 'categories',
+      path: `stores/${store.id}/categories`,
       id,
       data: {
         id,
-        name: String(c.name || `Categoria ${idx + 1}`).slice(0, 100),
+        storeId: store.id,
+        name: String(c.name || 'Categoria').slice(0, 100),
         description: String(c.description || '').slice(0, 300),
-        alertThresholdPct: Math.min(500, Math.max(0.5, Number(c.alertThresholdPct ?? c.alert_threshold_pct ?? 5))),
-        sortOrder: Number(c.sortOrder ?? c.sort_order ?? idx + 1),
-        ownerId: meta.ownerId,
-        memberIds: meta.memberIds,
+        alertThresholdPct: Math.min(500, Math.max(0.1, Number(c.alert_threshold_pct ?? c.alertThresholdPct ?? 5))),
+        sortOrder: Math.max(0, Number(c.sort_order ?? c.sortOrder ?? 0)),
+        ownerId: store.ownerId,
+        memberIds,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       },
     });
   }
 
-  for (let idx = 0; idx < rawIngs.length; idx++) {
-    const i = rawIngs[idx];
-    const id = sanitizeId(String(i.id || `ing_${idx + 1}`), 'ing');
-    const pricesObj = (i.prices && typeof i.prices === 'object' ? i.prices : {}) as Record<string, number>;
-    const cleanPrices: Record<string, number> = {};
-    for (const [ym, val] of Object.entries(pricesObj)) {
-      if (Number(val) > 0) {
-        cleanPrices[ym] = Number(val);
-        restoredQuotations += 1;
-      }
-    }
-    const rawBase = i.baseCost ?? i.base_cost;
-    const baseCost = rawBase !== null && rawBase !== undefined && Number(rawBase) > 0 ? Number(rawBase) : null;
-    writeOps.push({
+  for (const i of ings) {
+    const id = sanitizeId(String(i.id || ''), 'ing');
+    const bc = i.baseCost ?? i.base_cost;
+    ops.push({
       type: 'set',
-      path: 'ingredients',
+      path: `stores/${store.id}/ingredients`,
       id,
       data: {
         id,
-        sku: String(i.sku || `ING-${String(idx + 1).padStart(3, '0')}`).slice(0, 40),
-        name: String(i.name || `Insumo ${idx + 1}`).slice(0, 140),
-        categoryId: sanitizeId(String(i.categoryId ?? i.category_id ?? 'cat_01'), 'cat'),
-        categoryName: String(i.categoryName ?? i.category_name ?? 'Geral').slice(0, 100),
-        categorySortOrder: Number(i.categorySortOrder ?? 0),
+        storeId: store.id,
+        sku: String(i.sku || id).slice(0, 40),
+        name: String(i.name || 'Insumo').slice(0, 140),
+        categoryId: sanitizeId(String(i.categoryId || i.category_id || 'cat_01'), 'cat'),
+        categoryName: String(i.categoryName || i.category_name || 'Geral').slice(0, 100),
+        categorySortOrder: Math.max(0, Number(i.categorySortOrder ?? i.category_sort_order ?? 0)),
         unit: String(i.unit || 'kg').slice(0, 20),
-        supplier: String(i.supplier || 'Fornecedor Oficial').slice(0, 140),
-        packageSize: Math.max(0.0001, Number(i.packageSize ?? i.package_size ?? 1)),
-        baseCost,
-        alertThresholdPct: Math.min(500, Math.max(0.5, Number(i.alertThresholdPct ?? i.alert_threshold_pct ?? 5))),
-        prices: cleanPrices,
+        supplier: String(i.supplier || '').slice(0, 140),
+        packageSize: Math.max(0.01, Number(i.packageSize ?? i.package_size ?? 1)),
+        baseCost: bc !== null && bc !== undefined && Number(bc) > 0 ? Number(bc) : null,
+        alertThresholdPct: Math.min(500, Math.max(0.1, Number(i.alertThresholdPct ?? i.alert_threshold_pct ?? 5))),
+        prices: capMonthMap((i.prices as Record<string, number>) || {}),
         active: i.active !== false,
-        sortOrder: Number(i.sortOrder ?? idx + 1),
-        ownerId: meta.ownerId,
-        memberIds: meta.memberIds,
+        sortOrder: Math.max(0, Number(i.sortOrder ?? i.sort_order ?? 0)),
+        ownerId: store.ownerId,
+        memberIds,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       },
     });
   }
 
-  for (let idx = 0; idx < rawRecs.length; idx++) {
-    const r = rawRecs[idx];
-    const id = sanitizeId(String(r.id || `rec_${idx + 1}`), 'rec');
-    writeOps.push({
+  let restoreRecOrder = 1;
+  for (const r of recs) {
+    const id = sanitizeId(String(r.id || ''), 'rec');
+    const recName = String(r.name || 'Receita').slice(0, 160);
+    ops.push({
       type: 'set',
-      path: 'recipes',
+      path: `stores/${store.id}/recipes`,
       id,
       data: {
         id,
-        name: String(r.name || `Receita ${idx + 1}`).slice(0, 160),
-        category: String(r.category || 'Cardápio').slice(0, 80),
+        storeId: store.id,
+        name: recName,
+        category: String(r.category || inferLegacyProductCategory(recName)).slice(0, 80),
+        subcategory: String(r.subcategory || '').slice(0, 80),
+        sortOrder: Math.max(0, Number(r.sortOrder ?? r.sort_order ?? restoreRecOrder++)),
         yieldPortions: Math.max(1, Number(r.yieldPortions ?? r.yield_portions ?? 1)),
         prepMinutes: Math.max(0, Number(r.prepMinutes ?? r.prep_minutes ?? 0)),
         laborOverhead: Math.max(0, Number(r.laborOverhead ?? r.labor_overhead ?? 0)),
         notes: String(r.notes || '').slice(0, 500),
         items: Array.isArray(r.items) ? r.items.slice(0, 30) : [],
-        ownerId: meta.ownerId,
-        memberIds: meta.memberIds,
+        ownerId: store.ownerId,
+        memberIds,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       },
     });
   }
 
-  for (let idx = 0; idx < rawProds.length; idx++) {
-    const p = rawProds[idx];
-    const id = sanitizeId(String(p.id || `prd_${idx + 1}`), 'prd');
-    writeOps.push({
+  let restoreProdOrder = 1;
+  for (const p of prods) {
+    const id = sanitizeId(String(p.id || ''), 'prd');
+    const prodName = String(p.name || 'Produto').slice(0, 160);
+    const sp = Math.max(0, Number(p.sellingPrice ?? p.selling_price ?? 0));
+    ops.push({
       type: 'set',
-      path: 'products',
+      path: `stores/${store.id}/products`,
       id,
       data: {
         id,
-        sku: String(p.sku || `PRD-${String(idx + 1).padStart(3, '0')}`).slice(0, 40),
-        name: String(p.name || `Produto ${idx + 1}`).slice(0, 160),
-        recipeId: p.recipeId ? sanitizeId(String(p.recipeId), 'rec') : null,
-        sellingPrice: Math.max(0.01, Number(p.sellingPrice ?? p.selling_price ?? 10)),
+        storeId: store.id,
+        sku: String(p.sku || id).slice(0, 40),
+        name: prodName,
+        category: String(p.category || inferLegacyProductCategory(prodName)).slice(0, 80),
+        subcategory: String(p.subcategory || '').slice(0, 80),
+        sortOrder: Math.max(0, Number(p.sortOrder ?? p.sort_order ?? restoreProdOrder++)),
+        recipeId: p.recipeId || p.recipe_id ? sanitizeId(String(p.recipeId || p.recipe_id), 'rec') : null,
+        sellingPrice: sp,
         packagingCost: Math.max(0, Number(p.packagingCost ?? p.packaging_cost ?? 0)),
-        targetMarginPct: Math.min(95, Math.max(5, Number(p.targetMarginPct ?? p.target_margin_pct ?? 55))),
+        targetMarginPct: Math.min(99, Math.max(1, Number(p.targetMarginPct ?? p.target_margin_pct ?? 55))),
         monthlyVolume: Math.max(0, Number(p.monthlyVolume ?? p.monthly_volume ?? 0)),
-        ownerId: meta.ownerId,
-        memberIds: meta.memberIds,
+        monthlyPrices: capMonthMap((p.monthlyPrices as Record<string, number>) || {}),
+        monthlyManualCosts: capMonthMap((p.monthlyManualCosts as Record<string, number>) || {}),
+        ownerId: store.ownerId,
+        memberIds,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       },
     });
   }
 
-  const logId = makeDocId('log');
-  writeOps.push({
-    type: 'set',
-    path: 'auditLogs',
-    id: logId,
-    data: {
-      id: logId,
-      tableName: 'backupHistory',
-      recordId: null,
-      action: 'RESTORE',
-      userId: user.uid,
-      userEmail: user.email,
-      summary: `Restauração de snapshot concluída: ${rawIngs.length} ingredientes e ${restoredQuotations} cotações recuperados.`,
-      ownerId: meta.ownerId,
-      memberIds: meta.memberIds,
-      createdAt: serverTimestamp(),
-    },
+  await commitChunkedOps(ops, OperationType.WRITE, `stores/${store.id}/restore`);
+  await writeStoreAuditLog(store, currentUser, {
+    tableName: 'stores',
+    recordId: store.id,
+    action: 'RESTORE',
+    summary: `Backup restaurado na loja "${store.name}": ${cats.length} categorias, ${ings.length} insumos, ${recs.length} receitas, ${prods.length} produtos.`,
   });
 
-  await commitChunkedOps(writeOps, OperationType.CREATE, 'restoreSnapshot');
-  return { restoredIngredients: rawIngs.length, restoredQuotations };
+  return { categories: cats.length, ingredients: ings.length, recipes: recs.length, products: prods.length };
 }
 
-export async function updateRetentionPolicyFs(params: {
-  user: AuthUser;
-  meta: FsWorkspaceMeta;
-  field: 'retentionAuditDays' | 'retentionAlertsDays' | 'retentionBackupsDays';
-  days: number;
-}): Promise<void> {
-  const clamped = Math.min(3650, Math.max(7, Math.round(params.days)));
-  const logId = makeDocId('log');
+// ============================================================================
+// 7. MULTI-STORE MANAGEMENT & REPLICATION (MASTER-ONLY)
+// ============================================================================
+
+async function fetchStoreRawSubcollections(
+  storeId: string,
+  memberUid: string,
+): Promise<{
+  categories: DocumentData[];
+  ingredients: DocumentData[];
+  recipes: DocumentData[];
+  products: DocumentData[];
+}> {
+  const f = where('memberIds', 'array-contains', memberUid);
+  const [cSnap, iSnap, rSnap, pSnap] = await Promise.all([
+    getDocs(query(collection(db, `stores/${storeId}/categories`), f)),
+    getDocs(query(collection(db, `stores/${storeId}/ingredients`), f)),
+    getDocs(query(collection(db, `stores/${storeId}/recipes`), f)),
+    getDocs(query(collection(db, `stores/${storeId}/products`), f)),
+  ]);
+  return {
+    categories: cSnap.docs.map((d) => ({ ...d.data(), id: d.id })),
+    ingredients: iSnap.docs.map((d) => ({ ...d.data(), id: d.id })),
+    recipes: rSnap.docs.map((d) => ({ ...d.data(), id: d.id })),
+    products: pSnap.docs.map((d) => ({ ...d.data(), id: d.id })),
+  };
+}
+
+export async function createStoreFs(
+  currentMaster: AuthUser,
+  allUsers: AuthUser[],
+  payload: {
+    name: string;
+    code: string;
+    city: string;
+    type: StoreType;
+    initMode: 'empty' | 'official_seed' | 'clone';
+    sourceStore?: StoreDoc | null;
+  },
+): Promise<StoreDoc> {
+  const slug = sanitizeId(payload.code || payload.name, 'loja').toLowerCase();
+  const storeId = slug === 'matriz' ? makeDocId('loja') : `${slug}_${Date.now().toString(36).slice(-4)}`;
+  const adminUids = allUsers
+    .filter((u) => u.active && (u.role === 'admin_master' || u.role === 'admin'))
+    .map((u) => u.uid);
+  const memberIds = Array.from(new Set<string>([currentMaster.uid, ...adminUids])).slice(0, 50);
+
+  const storeDocData = {
+    id: storeId,
+    name: payload.name.trim().slice(0, 120),
+    code: payload.code.trim().toUpperCase().slice(0, 32),
+    city: payload.city.trim().slice(0, 100),
+    type: payload.type,
+    active: true,
+    seeded: true,
+    ownerId: currentMaster.uid,
+    memberIds,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    await setDoc(doc(db, 'stores', storeId), storeDocData);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `stores/${storeId}`);
+  }
+
+  const createdStore: StoreDoc = {
+    id: storeId,
+    name: storeDocData.name,
+    code: storeDocData.code,
+    city: storeDocData.city,
+    type: storeDocData.type,
+    active: true,
+    seeded: true,
+    ownerId: currentMaster.uid,
+    memberIds,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+
+  if (payload.initMode === 'official_seed') {
+    const seedOps = buildOfficialSeedOps(storeId, currentMaster.uid, memberIds);
+    await commitChunkedOps(seedOps, OperationType.WRITE, `stores/${storeId}/seed`);
+  } else if (payload.initMode === 'clone' && payload.sourceStore) {
+    await replicateStoreDataFs(currentMaster, payload.sourceStore, [createdStore], {
+      includeCatalog: true,
+      includeMonthlyPrices: true,
+      includeRecipesAndCmv: true,
+      mode: 'overwrite',
+    });
+  }
+
+  await writeStoreAuditLog(createdStore, currentMaster, {
+    tableName: 'stores',
+    recordId: storeId,
+    action: 'STORE',
+    summary: `Loja "${createdStore.name}" (${createdStore.code}) criada no modo ${
+      payload.initMode === 'official_seed'
+        ? 'Catálogo Oficial'
+        : payload.initMode === 'clone'
+          ? `Clone de ${payload.sourceStore?.name || 'origem'}`
+          : 'Base Vazia'
+    }.`,
+  });
+
+  return createdStore;
+}
+
+export async function updateStoreFs(
+  currentMaster: AuthUser,
+  store: StoreDoc,
+  patch: { name?: string; code?: string; city?: string; type?: StoreType; active?: boolean },
+): Promise<void> {
+  const data: Record<string, unknown> = { updatedAt: serverTimestamp() };
+  if (patch.name !== undefined) data.name = patch.name.trim().slice(0, 120);
+  if (patch.code !== undefined) data.code = patch.code.trim().toUpperCase().slice(0, 32);
+  if (patch.city !== undefined) data.city = patch.city.trim().slice(0, 100);
+  if (patch.type !== undefined) data.type = patch.type;
+  if (patch.active !== undefined) data.active = patch.active;
+
+  try {
+    await updateDoc(doc(db, 'stores', store.id), data);
+    await writeStoreAuditLog(store, currentMaster, {
+      tableName: 'stores',
+      recordId: store.id,
+      action: 'STORE',
+      summary: `Cadastro da loja "${patch.name || store.name}" atualizado.`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `stores/${store.id}`);
+  }
+}
+
+export async function deleteStoreFs(currentMaster: AuthUser, store: StoreDoc): Promise<void> {
+  if (store.id === 'matriz') {
+    throw new Error('A Loja Matriz não pode ser excluída.');
+  }
+  const f = where('memberIds', 'array-contains', currentMaster.uid);
+  const subCols = ['categories', 'ingredients', 'recipes', 'products', 'auditLogs', 'backupHistory'];
+  const ops: BatchOp[] = [];
+
+  for (const sub of subCols) {
+    const snap = await getDocs(query(collection(db, `stores/${store.id}/${sub}`), f));
+    for (const d of snap.docs) {
+      ops.push({ type: 'delete', path: `stores/${store.id}/${sub}`, id: d.id });
+    }
+  }
+  if (ops.length > 0) {
+    await commitChunkedOps(ops, OperationType.DELETE, `stores/${store.id}/subcollections`);
+  }
+  try {
+    await deleteDoc(doc(db, 'stores', store.id));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `stores/${store.id}`);
+  }
+}
+
+export interface ReplicationResultItem {
+  storeId: string;
+  storeName: string;
+  categoriesWritten: number;
+  ingredientsWritten: number;
+  recipesWritten: number;
+  productsWritten: number;
+}
+
+export async function replicateStoreDataFs(
+  currentMaster: AuthUser,
+  sourceStore: StoreDoc,
+  targetStores: StoreDoc[],
+  options: {
+    includeCatalog: boolean;
+    includeMonthlyPrices: boolean;
+    includeRecipesAndCmv: boolean;
+    mode: 'merge_new_only' | 'overwrite';
+  },
+): Promise<ReplicationResultItem[]> {
+  if (targetStores.length === 0) {
+    throw new Error('Selecione pelo menos uma loja de destino.');
+  }
+  if (!options.includeCatalog && !options.includeRecipesAndCmv) {
+    throw new Error('Selecione ao menos um módulo para replicar.');
+  }
+
+  const src = await fetchStoreRawSubcollections(sourceStore.id, currentMaster.uid);
+  const results: ReplicationResultItem[] = [];
+
+  for (const target of targetStores) {
+    if (target.id === sourceStore.id) continue;
+    const memberIds = ensureMemberIds(target, currentMaster.uid);
+    const tgt = await fetchStoreRawSubcollections(target.id, currentMaster.uid);
+
+    const existingCatIds = new Set(tgt.categories.map((c) => String(c.id)));
+    const existingIngIds = new Set(tgt.ingredients.map((i) => String(i.id)));
+    const existingRecIds = new Set(tgt.recipes.map((r) => String(r.id)));
+    const existingProdIds = new Set(tgt.products.map((p) => String(p.id)));
+
+    const deleteOps: BatchOp[] = [];
+    const writeOps: BatchOp[] = [];
+
+    let categoriesWritten = 0;
+    let ingredientsWritten = 0;
+    let recipesWritten = 0;
+    let productsWritten = 0;
+
+    if (options.includeCatalog) {
+      if (options.mode === 'overwrite') {
+        for (const c of tgt.categories) {
+          deleteOps.push({ type: 'delete', path: `stores/${target.id}/categories`, id: String(c.id) });
+        }
+        for (const i of tgt.ingredients) {
+          deleteOps.push({ type: 'delete', path: `stores/${target.id}/ingredients`, id: String(i.id) });
+        }
+      }
+
+      for (const c of src.categories) {
+        const id = String(c.id);
+        if (options.mode === 'merge_new_only' && existingCatIds.has(id)) continue;
+        writeOps.push({
+          type: 'set',
+          path: `stores/${target.id}/categories`,
+          id,
+          data: {
+            id,
+            storeId: target.id,
+            name: String(c.name || 'Categoria').slice(0, 100),
+            description: String(c.description || '').slice(0, 300),
+            alertThresholdPct: Math.min(500, Math.max(0.1, Number(c.alertThresholdPct || 5))),
+            sortOrder: Math.max(0, Number(c.sortOrder || 0)),
+            ownerId: target.ownerId,
+            memberIds,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+        });
+        categoriesWritten++;
+      }
+
+      for (const i of src.ingredients) {
+        const id = String(i.id);
+        if (options.mode === 'merge_new_only' && existingIngIds.has(id)) continue;
+        const prices = options.includeMonthlyPrices
+          ? capMonthMap((i.prices as Record<string, number>) || {})
+          : {};
+        const baseCost =
+          options.includeMonthlyPrices && i.baseCost !== null && Number(i.baseCost) > 0
+            ? Number(i.baseCost)
+            : null;
+        writeOps.push({
+          type: 'set',
+          path: `stores/${target.id}/ingredients`,
+          id,
+          data: {
+            id,
+            storeId: target.id,
+            sku: String(i.sku || id).slice(0, 40),
+            name: String(i.name || 'Insumo').slice(0, 140),
+            categoryId: String(i.categoryId || 'cat_01'),
+            categoryName: String(i.categoryName || 'Geral').slice(0, 100),
+            categorySortOrder: Math.max(0, Number(i.categorySortOrder || 0)),
+            unit: String(i.unit || 'kg').slice(0, 20),
+            supplier: String(i.supplier || '').slice(0, 140),
+            packageSize: Math.max(0.01, Number(i.packageSize || 1)),
+            baseCost,
+            alertThresholdPct: Math.min(500, Math.max(0.1, Number(i.alertThresholdPct || 5))),
+            prices,
+            active: i.active !== false,
+            sortOrder: Math.max(0, Number(i.sortOrder || 0)),
+            ownerId: target.ownerId,
+            memberIds,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+        });
+        ingredientsWritten++;
+      }
+    }
+
+    if (options.includeRecipesAndCmv) {
+      if (options.mode === 'overwrite') {
+        for (const r of tgt.recipes) {
+          deleteOps.push({ type: 'delete', path: `stores/${target.id}/recipes`, id: String(r.id) });
+        }
+        for (const p of tgt.products) {
+          deleteOps.push({ type: 'delete', path: `stores/${target.id}/products`, id: String(p.id) });
+        }
+      }
+
+      let repRecOrder = 1;
+      for (const r of src.recipes) {
+        const id = String(r.id);
+        if (options.mode === 'merge_new_only' && existingRecIds.has(id)) continue;
+        const recName = String(r.name || 'Receita').slice(0, 160);
+        writeOps.push({
+          type: 'set',
+          path: `stores/${target.id}/recipes`,
+          id,
+          data: {
+            id,
+            storeId: target.id,
+            name: recName,
+            category: String(r.category || inferLegacyProductCategory(recName)).slice(0, 80),
+            subcategory: String(r.subcategory || '').slice(0, 80),
+            sortOrder: Math.max(0, Number(r.sortOrder || repRecOrder++)),
+            yieldPortions: Math.max(1, Number(r.yieldPortions || 1)),
+            prepMinutes: Math.max(0, Number(r.prepMinutes || 0)),
+            laborOverhead: Math.max(0, Number(r.laborOverhead || 0)),
+            notes: String(r.notes || '').slice(0, 500),
+            items: Array.isArray(r.items) ? r.items.slice(0, 30) : [],
+            ownerId: target.ownerId,
+            memberIds,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+        });
+        recipesWritten++;
+      }
+
+      let repProdOrder = 1;
+      for (const p of src.products) {
+        const id = String(p.id);
+        if (options.mode === 'merge_new_only' && existingProdIds.has(id)) continue;
+        const prodName = String(p.name || 'Produto').slice(0, 160);
+        writeOps.push({
+          type: 'set',
+          path: `stores/${target.id}/products`,
+          id,
+          data: {
+            id,
+            storeId: target.id,
+            sku: String(p.sku || id).slice(0, 40),
+            name: prodName,
+            category: String(p.category || inferLegacyProductCategory(prodName)).slice(0, 80),
+            subcategory: String(p.subcategory || '').slice(0, 80),
+            sortOrder: Math.max(0, Number(p.sortOrder || repProdOrder++)),
+            recipeId: p.recipeId ? String(p.recipeId) : null,
+            sellingPrice: Math.max(0, Number(p.sellingPrice || 0)),
+            packagingCost: Math.max(0, Number(p.packagingCost || 0)),
+            targetMarginPct: Math.min(99, Math.max(1, Number(p.targetMarginPct || 55))),
+            monthlyVolume: Math.max(0, Number(p.monthlyVolume || 0)),
+            monthlyPrices: capMonthMap((p.monthlyPrices as Record<string, number>) || {}),
+            monthlyManualCosts: capMonthMap((p.monthlyManualCosts as Record<string, number>) || {}),
+            ownerId: target.ownerId,
+            memberIds,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+        });
+        productsWritten++;
+      }
+    }
+
+    if (deleteOps.length > 0) {
+      await commitChunkedOps(deleteOps, OperationType.DELETE, `stores/${target.id}/replicate-clear`);
+    }
+    if (writeOps.length > 0) {
+      await commitChunkedOps(writeOps, OperationType.WRITE, `stores/${target.id}/replicate-write`);
+    }
+
+    await writeStoreAuditLog(target, currentMaster, {
+      tableName: 'stores',
+      recordId: sourceStore.id,
+      action: 'REPLICATE',
+      summary: `Replicação (${options.mode === 'overwrite' ? 'Sobrescrever' : 'Somente novos'}) vinda de "${sourceStore.name}": ${categoriesWritten} categorias, ${ingredientsWritten} insumos, ${recipesWritten} receitas e ${productsWritten} produtos.`,
+    });
+
+    results.push({
+      storeId: target.id,
+      storeName: target.name,
+      categoriesWritten,
+      ingredientsWritten,
+      recipesWritten,
+      productsWritten,
+    });
+  }
+
+  return results;
+}
+
+// ============================================================================
+// 8. USER PROVISIONING (EMAIL & PASSWORD) & MEMBER SYNC (MASTER-ONLY)
+// ============================================================================
+
+async function syncStoreMembershipFs(
+  currentMaster: AuthUser,
+  store: StoreDoc,
+  nextMemberIds: string[],
+): Promise<void> {
+  const safeMembers = Array.from(new Set<string>([store.ownerId, currentMaster.uid, ...nextMemberIds])).slice(
+    0,
+    50,
+  );
   const ops: BatchOp[] = [
     {
       type: 'update',
-      path: 'workspaceMeta',
-      id: 'default',
+      path: 'stores',
+      id: store.id,
       data: {
-        [params.field]: clamped,
+        memberIds: safeMembers,
         updatedAt: serverTimestamp(),
       },
     },
-    {
-      type: 'set',
-      path: 'auditLogs',
-      id: logId,
-      data: {
-        id: logId,
-        tableName: 'workspaceMeta',
-        recordId: 'default',
-        action: 'UPDATE',
-        userId: params.user.uid,
-        userEmail: params.user.email,
-        summary: `Política ${params.field} ajustada para ${clamped} dias.`,
-        ownerId: params.meta.ownerId,
-        memberIds: params.meta.memberIds,
-        createdAt: serverTimestamp(),
-      },
-    },
   ];
-  await commitChunkedOps(ops, OperationType.UPDATE, 'workspaceMeta/default');
+
+  const f = where('memberIds', 'array-contains', currentMaster.uid);
+  const updatableSubCols = ['categories', 'ingredients', 'recipes', 'products'];
+  for (const sub of updatableSubCols) {
+    const snap = await getDocs(query(collection(db, `stores/${store.id}/${sub}`), f));
+    for (const d of snap.docs) {
+      ops.push({
+        type: 'update',
+        path: `stores/${store.id}/${sub}`,
+        id: d.id,
+        data: {
+          memberIds: safeMembers,
+          updatedAt: serverTimestamp(),
+        },
+      });
+    }
+  }
+
+  // backupHistory allows updating memberIds only (no updatedAt)
+  const bkpSnap = await getDocs(query(collection(db, `stores/${store.id}/backupHistory`), f));
+  for (const d of bkpSnap.docs) {
+    ops.push({
+      type: 'update',
+      path: `stores/${store.id}/backupHistory`,
+      id: d.id,
+      data: { memberIds: safeMembers },
+    });
+  }
+
+  await commitChunkedOps(ops, OperationType.UPDATE, `stores/${store.id}/members`);
 }
 
-export async function runRetentionPurgeFs(params: {
-  user: AuthUser;
-  meta: FsWorkspaceMeta;
-  auditLogs: AuditLogRow[];
-  alerts: PriceAlertRow[];
-  backupHistory: BackupHistoryRow[];
-}): Promise<{ auditLogs: number; alerts: number; backupHistory: number }> {
-  const now = Date.now();
-  const msDay = 86_400_000;
-  const ops: BatchOp[] = [];
-  let purgedLogs = 0;
-  let purgedAlerts = 0;
-  let purgedBackups = 0;
-
-  for (const log of params.auditLogs) {
-    const ageDays = (now - new Date(log.created_at).getTime()) / msDay;
-    if (ageDays > params.meta.retentionAuditDays) {
-      ops.push({ type: 'delete', path: 'auditLogs', id: log.id });
-      purgedLogs += 1;
+function computeDesiredStoreMembers(store: StoreDoc, users: AuthUser[], masterUid: string): string[] {
+  const members = new Set<string>([store.ownerId, masterUid]);
+  for (const u of users) {
+    if (!u.active) continue;
+    if (u.role === 'admin_master' || u.role === 'admin') {
+      members.add(u.uid);
+    } else if (u.role === 'franqueado' && u.assignedStoreIds.includes(store.id)) {
+      members.add(u.uid);
     }
   }
-  for (const al of params.alerts) {
-    const ageDays = (now - new Date(al.created_at).getTime()) / msDay;
-    if (al.status === 'resolvido' && ageDays > params.meta.retentionAlertsDays) {
-      ops.push({ type: 'delete', path: 'alerts', id: al.id });
-      purgedAlerts += 1;
-    }
-  }
-  for (const bkp of params.backupHistory) {
-    const ageDays = (now - new Date(bkp.created_at).getTime()) / msDay;
-    if (ageDays > params.meta.retentionBackupsDays) {
-      ops.push({ type: 'delete', path: 'backupHistory', id: bkp.id });
-      purgedBackups += 1;
-    }
-  }
-
-  const nowIso = new Date().toISOString();
-  const logId = makeDocId('log');
-  ops.push({
-    type: 'update',
-    path: 'workspaceMeta',
-    id: 'default',
-    data: {
-      lastRetentionRunAt: nowIso,
-      updatedAt: serverTimestamp(),
-    },
-  });
-  ops.push({
-    type: 'set',
-    path: 'auditLogs',
-    id: logId,
-    data: {
-      id: logId,
-      tableName: 'auditLogs',
-      recordId: null,
-      action: 'RETENTION',
-      userId: params.user.uid,
-      userEmail: params.user.email,
-      summary: `Expurgo de retenção executado: ${purgedLogs} logs, ${purgedAlerts} alertas resolvidos e ${purgedBackups} históricos de backup removidos.`,
-      ownerId: params.meta.ownerId,
-      memberIds: params.meta.memberIds,
-      createdAt: serverTimestamp(),
-    },
-  });
-
-  await commitChunkedOps(ops, OperationType.WRITE, 'retentionPurge');
-  return { auditLogs: purgedLogs, alerts: purgedAlerts, backupHistory: purgedBackups };
+  return Array.from(members).slice(0, 50);
 }
 
-export async function updateTeamMemberAccessFs(params: {
-  adminUser: AuthUser;
-  meta: FsWorkspaceMeta;
-  targetUser: AuthUser;
-  role: UserRole;
-  active: boolean;
-  grantWorkspaceAccess: boolean;
-}): Promise<void> {
-  const { adminUser, meta, targetUser, role, active, grantWorkspaceAccess } = params;
-  const currentMembers = new Set<string>(meta.memberIds);
-  if (active && grantWorkspaceAccess) {
-    currentMembers.add(targetUser.uid);
-  } else if (targetUser.uid !== meta.ownerId) {
-    currentMembers.delete(targetUser.uid);
+export async function createUserAccountFs(
+  currentMaster: AuthUser,
+  allUsers: AuthUser[],
+  allStores: StoreDoc[],
+  payload: {
+    name: string;
+    email: string;
+    password: string;
+    role: UserRole;
+    assignedStoreIds: string[];
+  },
+): Promise<AuthUser> {
+  const cleanEmail = payload.email.trim().toLowerCase();
+  const cleanName = payload.name.trim().slice(0, 120);
+  if (!cleanEmail || !cleanEmail.includes('@')) {
+    throw new Error('Informe um endereço de e-mail válido.');
   }
-  const nextMembers = Array.from(currentMembers).slice(0, 25);
+  if (!payload.password || payload.password.length < 6) {
+    throw new Error('A senha provisória deve ter no mínimo 6 caracteres.');
+  }
 
+  const effectiveStores =
+    payload.role === 'franqueado'
+      ? payload.assignedStoreIds.filter((sid) => allStores.some((s) => s.id === sid))
+      : allStores.map((s) => s.id);
+
+  if (payload.role === 'franqueado' && effectiveStores.length === 0) {
+    throw new Error('Selecione ao menos uma loja para o acesso de Franqueado.');
+  }
+
+  // 1. Provision user via secondary Firebase Auth app so Master stays signed in
+  const secAuth = getProvisioningAuth();
+  let newUid: string;
   try {
-    // 1. Update target user profile
-    await updateDoc(doc(db, 'users', targetUser.uid), {
-      role,
-      active,
-      workspaceOwnerId: active && grantWorkspaceAccess ? meta.ownerId : '',
+    const cred = await createUserWithEmailAndPassword(secAuth, cleanEmail, payload.password);
+    newUid = cred.user.uid;
+    try {
+      await updateProfile(cred.user, { displayName: cleanName });
+    } catch {
+      // non-blocking
+    }
+    try {
+      await sendEmailVerification(cred.user);
+    } catch {
+      // non-blocking
+    }
+    await signOut(secAuth);
+  } catch (err) {
+    const code = (err as { code?: string }).code || '';
+    if (code === 'auth/operation-not-allowed') {
+      throw new Error(
+        'O provedor E-mail/senha ainda não está ativado no Firebase Console. Ative em Authentication > Sign-in method > E-mail/senha e tente novamente.',
+      );
+    }
+    if (code === 'auth/email-already-in-use') {
+      throw new Error('Este e-mail já está cadastrado no Firebase Authentication.');
+    }
+    if (code === 'auth/weak-password') {
+      throw new Error('Senha muito fraca. Utilize pelo menos 6 caracteres combinando letras e números.');
+    }
+    if (code === 'auth/invalid-email') {
+      throw new Error('Formato de e-mail inválido.');
+    }
+    throw new Error((err as Error).message || 'Não foi possível criar a conta.');
+  }
+
+  // 2. Write profile & role markers using Master's primary Firestore session
+  try {
+    await setDoc(doc(db, 'users', newUid), {
+      uid: newUid,
+      name: cleanName,
+      email: cleanEmail,
+      role: payload.role,
+      active: true,
+      authMethod: 'password',
+      assignedStoreIds: effectiveStores.slice(0, 30),
+      workspaceOwnerId: currentMaster.uid,
+      createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
 
-    // 2. Sync admins/{uid} marker
+    if (payload.role === 'admin_master') {
+      await setDoc(doc(db, 'masters', newUid), {
+        uid: newUid,
+        email: cleanEmail,
+        grantedBy: currentMaster.uid,
+        createdAt: serverTimestamp(),
+      });
+    }
+    if (payload.role === 'admin_master' || payload.role === 'admin') {
+      await setDoc(doc(db, 'admins', newUid), {
+        uid: newUid,
+        email: cleanEmail,
+        grantedBy: currentMaster.uid,
+        createdAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `users/${newUid}`);
+  }
+
+  const createdUser: AuthUser = {
+    uid: newUid,
+    name: cleanName,
+    email: cleanEmail,
+    role: payload.role,
+    active: true,
+    authMethod: 'password',
+    assignedStoreIds: effectiveStores,
+    workspaceOwnerId: currentMaster.uid,
+    createdAt: new Date().toISOString(),
+  };
+
+  // 3. Propagate membership to target stores & their subcollections
+  const nextUsers = [...allUsers.filter((u) => u.uid !== newUid), createdUser];
+  const targetStores =
+    payload.role === 'franqueado'
+      ? allStores.filter((s) => effectiveStores.includes(s.id))
+      : allStores;
+
+  for (const store of targetStores) {
+    const desired = computeDesiredStoreMembers(store, nextUsers, currentMaster.uid);
+    await syncStoreMembershipFs(currentMaster, store, desired);
+  }
+
+  const logStore = allStores.find((s) => s.id === 'matriz') || allStores[0];
+  if (logStore) {
+    await writeStoreAuditLog(logStore, currentMaster, {
+      tableName: 'users',
+      recordId: newUid,
+      action: 'USER',
+      summary: `Novo acesso criado para "${cleanName}" (${cleanEmail}) como ${payload.role} em ${targetStores.length} loja(s).`,
+    });
+  }
+
+  return createdUser;
+}
+
+export async function updateUserAccessFs(
+  currentMaster: AuthUser,
+  targetUser: AuthUser,
+  allUsers: AuthUser[],
+  allStores: StoreDoc[],
+  patch: {
+    name?: string;
+    role?: UserRole;
+    active?: boolean;
+    assignedStoreIds?: string[];
+  },
+): Promise<void> {
+  if (targetUser.email.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase()) {
+    throw new Error('O Administrador Master principal não pode ter o papel rebaixado ou desativado.');
+  }
+
+  const nextRole = patch.role ?? targetUser.role;
+  const nextActive = patch.active ?? targetUser.active;
+  const nextName = (patch.name ?? targetUser.name).trim().slice(0, 120);
+  const nextStores =
+    nextRole === 'franqueado'
+      ? (patch.assignedStoreIds ?? targetUser.assignedStoreIds).filter((sid) =>
+          allStores.some((s) => s.id === sid),
+        )
+      : allStores.map((s) => s.id);
+
+  try {
+    await updateDoc(doc(db, 'users', targetUser.uid), {
+      name: nextName,
+      role: nextRole,
+      active: nextActive,
+      assignedStoreIds: nextStores.slice(0, 30),
+      updatedAt: serverTimestamp(),
+    });
+
+    // Synchronize masters/{uid} and admins/{uid} markers
+    const masterRef = doc(db, 'masters', targetUser.uid);
     const adminRef = doc(db, 'admins', targetUser.uid);
-    if (role === 'admin' && active) {
-      const snap = await getDoc(adminRef);
-      if (!snap.exists()) {
-        await setDoc(adminRef, {
+    const [mSnap, aSnap] = await Promise.all([getDoc(masterRef), getDoc(adminRef)]);
+
+    if (nextActive && nextRole === 'admin_master') {
+      if (!mSnap.exists()) {
+        await setDoc(masterRef, {
           uid: targetUser.uid,
           email: targetUser.email,
-          grantedBy: adminUser.uid,
+          grantedBy: currentMaster.uid,
           createdAt: serverTimestamp(),
         });
       }
-    } else if (targetUser.uid !== adminUser.uid) {
-      const snap = await getDoc(adminRef);
-      if (snap.exists()) {
-        await deleteDoc(adminRef);
+      if (!aSnap.exists()) {
+        await setDoc(adminRef, {
+          uid: targetUser.uid,
+          email: targetUser.email,
+          grantedBy: currentMaster.uid,
+          createdAt: serverTimestamp(),
+        });
       }
-    }
-
-    // 3. Propagate memberIds to workspaceMeta and all shared collections
-    const ops: BatchOp[] = [
-      {
-        type: 'update',
-        path: 'workspaceMeta',
-        id: 'default',
-        data: { memberIds: nextMembers, updatedAt: serverTimestamp() },
-      },
-    ];
-
-    const sharedColsWithUpdatedAt = ['categories', 'ingredients', 'recipes', 'products', 'alerts'];
-    for (const colName of sharedColsWithUpdatedAt) {
-      const snap = await getDocs(
-        query(collection(db, colName), where('memberIds', 'array-contains', adminUser.uid)),
-      );
-      snap.forEach((d) => {
-        ops.push({
-          type: 'update',
-          path: colName,
-          id: d.id,
-          data: { memberIds: nextMembers, updatedAt: serverTimestamp() },
+    } else if (nextActive && nextRole === 'admin') {
+      if (mSnap.exists()) await deleteDoc(masterRef);
+      if (!aSnap.exists()) {
+        await setDoc(adminRef, {
+          uid: targetUser.uid,
+          email: targetUser.email,
+          grantedBy: currentMaster.uid,
+          createdAt: serverTimestamp(),
         });
-      });
+      }
+    } else {
+      if (mSnap.exists()) await deleteDoc(masterRef);
+      if (aSnap.exists()) await deleteDoc(adminRef);
     }
-
-    const sharedColsNoUpdatedAt = ['transactions', 'backupHistory'];
-    for (const colName of sharedColsNoUpdatedAt) {
-      const snap = await getDocs(
-        query(collection(db, colName), where('memberIds', 'array-contains', adminUser.uid)),
-      );
-      snap.forEach((d) => {
-        ops.push({
-          type: 'update',
-          path: colName,
-          id: d.id,
-          data: { memberIds: nextMembers },
-        });
-      });
-    }
-
-    const logId = makeDocId('log');
-    ops.push({
-      type: 'set',
-      path: 'auditLogs',
-      id: logId,
-      data: {
-        id: logId,
-        tableName: 'users',
-        recordId: targetUser.uid,
-        action: 'UPDATE',
-        userId: adminUser.uid,
-        userEmail: adminUser.email,
-        summary: `Acesso de ${targetUser.email} atualizado: perfil=${role}, ativo=${active}, workspace=${grantWorkspaceAccess}.`,
-        ownerId: meta.ownerId,
-        memberIds: nextMembers,
-        createdAt: serverTimestamp(),
-      },
-    });
-
-    await commitChunkedOps(ops, OperationType.UPDATE, `users/${targetUser.uid}`);
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `users/${targetUser.uid}`);
   }
+
+  const updatedUser: AuthUser = {
+    ...targetUser,
+    name: nextName,
+    role: nextRole,
+    active: nextActive,
+    assignedStoreIds: nextStores,
+  };
+  const nextUsers = allUsers.map((u) => (u.uid === targetUser.uid ? updatedUser : u));
+
+  for (const store of allStores) {
+    const hadAccess = store.memberIds.includes(targetUser.uid);
+    const desired = computeDesiredStoreMembers(store, nextUsers, currentMaster.uid);
+    const willHaveAccess = desired.includes(targetUser.uid);
+    if (hadAccess !== willHaveAccess) {
+      await syncStoreMembershipFs(currentMaster, store, desired);
+    }
+  }
+
+  const logStore = allStores.find((s) => s.id === 'matriz') || allStores[0];
+  if (logStore) {
+    await writeStoreAuditLog(logStore, currentMaster, {
+      tableName: 'users',
+      recordId: targetUser.uid,
+      action: 'USER',
+      summary: `Permissões de "${nextName}" (${targetUser.email}) atualizadas: perfil ${nextRole}, status ${
+        nextActive ? 'Ativo' : 'Desativado'
+      }, ${nextStores.length} loja(s).`,
+    });
+  }
 }
 
-export async function triggerReseedIfEmptyFs(
-  user: AuthUser,
-  meta: FsWorkspaceMeta,
-): Promise<void> {
-  await seedOfficialWorkspace(user.uid, user.email, user.name, meta.ownerId, meta.memberIds);
+export async function sendUserPasswordResetFs(email: string): Promise<void> {
+  await sendPasswordResetEmail(auth, email.trim().toLowerCase());
 }
-
-// Keep unused DocumentData type clean
-export type { DocumentData };

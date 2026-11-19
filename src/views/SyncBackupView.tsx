@@ -9,6 +9,7 @@ import {
   LogOut,
   CheckCircle2,
   Upload,
+  RotateCcw,
 } from 'lucide-react';
 import {
   DEFAULT_SPREADSHEET_GID,
@@ -30,34 +31,34 @@ import {
   type SheetTabMeta,
 } from '../lib/googleWorkspace';
 import {
-  buildWorkspaceSnapshot,
-  importSheetBatchFs,
+  importSpreadsheetRowsFs,
   recordBackupFs,
-  restoreSnapshotBatchFs,
+  resetStoreToOfficialSeedFs,
+  restoreSnapshotFs,
 } from '../lib/firestoreStore';
 import { downloadTextFile, parseLocalSpreadsheetFile } from '../lib/exporters';
 import { GoogleSignInButton } from '../components/GoogleSignInButton';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { PWAInstallButton } from '../components/PWAInstallButton';
-import type { AuthUser, WorkspaceCollections } from '../types';
+import type { AuthUser, StoreCollections } from '../types';
 
 const DEFAULT_SHEET_URL = `https://docs.google.com/spreadsheets/d/${DEFAULT_SPREADSHEET_ID}/edit?gid=${DEFAULT_SPREADSHEET_GID}#gid=${DEFAULT_SPREADSHEET_GID}`;
 
 interface SyncBackupViewProps {
   user: AuthUser;
-  workspace: WorkspaceCollections;
+  storeData: StoreCollections;
   onNotify: (msg: string, tone?: 'info' | 'warn' | 'error') => void;
 }
 
 export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
   user,
-  workspace,
+  storeData,
   onNotify,
 }) => {
+  const store = storeData.store;
   const [googleToken, setGoogleToken] = useState<string | null>(getGoogleAccessToken());
   const [connectingGoogle, setConnectingGoogle] = useState(false);
 
-  // Sheets import state
   const [sheetUrl, setSheetUrl] = useState(DEFAULT_SHEET_URL);
   const [sheetMeta, setSheetMeta] = useState<{ title: string; tabs: SheetTabMeta[] } | null>(null);
   const [selectedTab, setSelectedTab] = useState('');
@@ -68,11 +69,9 @@ export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
     products: ParsedImportProduct[];
     detectedColumns: string[];
   } | null>(null);
-  const [replaceExisting, setReplaceExisting] = useState(false);
   const [confirmImportOpen, setConfirmImportOpen] = useState(false);
   const [importing, setImporting] = useState(false);
 
-  // Google Drive & Local JSON Backup state
   const [driveBackups, setDriveBackups] = useState<DriveBackupFile[]>([]);
   const [loadingDrive, setLoadingDrive] = useState(false);
   const [confirmUploadDrive, setConfirmUploadDrive] = useState(false);
@@ -83,6 +82,8 @@ export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
     snapshot: Record<string, unknown>;
   } | null>(null);
   const [restoring, setRestoring] = useState(false);
+  const [confirmSeedReset, setConfirmSeedReset] = useState(false);
+  const [resettingSeed, setResettingSeed] = useState(false);
 
   useEffect(() => {
     return subscribeWorkspaceToken((tok) => setGoogleToken(tok));
@@ -109,15 +110,33 @@ export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
     }
   }, [googleToken, refreshDriveList]);
 
+  const buildStoreSnapshotPayload = () => {
+    const safeSlug = (store?.code || store?.id || 'loja').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const filename = `CustoBase_Backup_${safeSlug}_${new Date().toISOString().slice(0, 10)}.json`;
+    const serialized = JSON.stringify(
+      {
+        version: 2,
+        exportedAt: new Date().toISOString(),
+        store: store
+          ? { id: store.id, name: store.name, code: store.code, city: store.city, type: store.type }
+          : null,
+        categories: storeData.categories,
+        ingredients: storeData.ingredients,
+        recipes: storeData.recipes,
+        products: storeData.products,
+      },
+      null,
+      2,
+    );
+    return { filename, serialized };
+  };
+
   const handleGoogleConnect = async () => {
     setConnectingGoogle(true);
     try {
       const res = await connectGoogleWorkspace();
       setGoogleToken(res.accessToken);
-      onNotify(
-        `Google Sheets e Drive conectados em memória como ${res.user.email || user.email}.`,
-        'info',
-      );
+      onNotify(`Google Sheets e Drive autorizados em memória.`, 'info');
       void refreshDriveList(res.accessToken);
     } catch (err) {
       onNotify((err as Error).message || 'Falha ao conectar com o Google Workspace.', 'error');
@@ -131,7 +150,7 @@ export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
     setGoogleToken(null);
     setSheetMeta(null);
     setDriveBackups([]);
-    onNotify('Token do Google Workspace removido da memória.', 'info');
+    onNotify('Conexão do Google Workspace encerrada.', 'info');
   };
 
   const handleLoadSpreadsheetMeta = async () => {
@@ -155,7 +174,7 @@ export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
           ...parsed,
         });
         onNotify(
-          `Aba "${matched.title}" lida: ${parsed.ingredients.length} ingredientes identificados.`,
+          `Aba "${matched.title}" lida: ${parsed.ingredients.length} ingredientes detectados.`,
           'info',
         );
       }
@@ -205,25 +224,26 @@ export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
     e.target.value = '';
   };
 
-  const executeFirestoreImport = async () => {
-    if (!previewImport || !workspace.meta) return;
+  const executeImport = async () => {
+    if (!previewImport || !store) return;
     setImporting(true);
     try {
-      const res = await importSheetBatchFs({
+      const res = await importSpreadsheetRowsFs(
+        store,
         user,
-        meta: workspace.meta,
-        sourceLabel: previewImport.sourceLabel,
-        replaceExisting,
-        existingCategories: workspace.categories,
-        existingIngredients: workspace.ingredients,
-        existingProducts: workspace.products,
-        ingredients: previewImport.ingredients,
-        products: previewImport.products,
-      });
+        storeData.categories,
+        storeData.ingredients,
+        storeData.products,
+        {
+          sourceLabel: previewImport.sourceLabel,
+          ingredients: previewImport.ingredients,
+          products: previewImport.products,
+        },
+      );
       setConfirmImportOpen(false);
       setPreviewImport(null);
       onNotify(
-        `Importação no Cloud Firestore concluída: ${res.importedIngredients} ingredientes, ${res.importedQuotes} cotações e ${res.alertsCreated} alertas.`,
+        `Importação em "${store.name}": ${res.importedIngredients} novos, ${res.updatedIngredients} atualizados e ${res.importedProducts} produtos.`,
         'info',
       );
     } catch (err) {
@@ -234,23 +254,20 @@ export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
   };
 
   const handleUploadDriveBackup = async () => {
-    if (!googleToken || !workspace.meta) return;
+    if (!googleToken || !store) return;
     setUploadingDrive(true);
     try {
-      const payload = await buildWorkspaceSnapshot(workspace);
-      const uploaded = await uploadBackupToDrive(payload.filename, payload.serialized, googleToken);
-      await recordBackupFs({
-        user,
-        meta: workspace.meta,
+      const { filename, serialized } = buildStoreSnapshotPayload();
+      const uploaded = await uploadBackupToDrive(filename, serialized, googleToken);
+      await recordBackupFs(store, user, {
         destination: 'google_drive',
         filename: uploaded.name,
-        sizeBytes: payload.sizeBytes,
+        jsonContent: serialized,
         driveFileId: uploaded.id,
-        checksumSha256: payload.checksum,
       });
       setConfirmUploadDrive(false);
       await refreshDriveList(googleToken);
-      onNotify(`Backup "${uploaded.name}" salvo no Google Drive com sucesso.`, 'info');
+      onNotify(`Backup "${uploaded.name}" salvo no Google Drive.`, 'info');
     } catch (err) {
       onNotify((err as Error).message, 'error');
     } finally {
@@ -259,20 +276,17 @@ export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
   };
 
   const handleDownloadJsonSnapshot = async () => {
-    if (!workspace.meta) return;
+    if (!store) return;
     try {
-      const payload = await buildWorkspaceSnapshot(workspace);
-      downloadTextFile(payload.filename, payload.serialized, 'application/json');
-      await recordBackupFs({
-        user,
-        meta: workspace.meta,
+      const { filename, serialized } = buildStoreSnapshotPayload();
+      downloadTextFile(filename, serialized, 'application/json');
+      await recordBackupFs(store, user, {
         destination: 'json_snapshot',
-        filename: payload.filename,
-        sizeBytes: payload.sizeBytes,
+        filename,
+        jsonContent: serialized,
         driveFileId: null,
-        checksumSha256: payload.checksum,
       });
-      onNotify(`Snapshot JSON "${payload.filename}" baixado e registrado na auditoria.`, 'info');
+      onNotify(`Snapshot "${filename}" exportado com sucesso.`, 'info');
     } catch (err) {
       onNotify((err as Error).message, 'error');
     }
@@ -292,19 +306,14 @@ export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
   };
 
   const handleRestoreFromDrive = async () => {
-    if (!googleToken || !restoreTarget || !workspace.meta) return;
+    if (!googleToken || !restoreTarget || !store) return;
     setRestoring(true);
     try {
       const snapshot = await downloadDriveBackup(restoreTarget.id, googleToken);
-      const res = await restoreSnapshotBatchFs({
-        user,
-        meta: workspace.meta,
-        current: workspace,
-        snapshot,
-      });
+      const res = await restoreSnapshotFs(store, user, storeData, snapshot);
       setRestoreTarget(null);
       onNotify(
-        `Restauração concluída: ${res.restoredIngredients} ingredientes e ${res.restoredQuotations} cotações recuperados.`,
+        `Loja "${store.name}" restaurada: ${res.ingredients} insumos e ${res.products} produtos.`,
         'info',
       );
     } catch (err) {
@@ -315,18 +324,13 @@ export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
   };
 
   const handleRestoreFromLocalJson = async () => {
-    if (!localRestorePayload || !workspace.meta) return;
+    if (!localRestorePayload || !store) return;
     setRestoring(true);
     try {
-      const res = await restoreSnapshotBatchFs({
-        user,
-        meta: workspace.meta,
-        current: workspace,
-        snapshot: localRestorePayload.snapshot,
-      });
+      const res = await restoreSnapshotFs(store, user, storeData, localRestorePayload.snapshot);
       setLocalRestorePayload(null);
       onNotify(
-        `Restauração local concluída: ${res.restoredIngredients} ingredientes e ${res.restoredQuotations} cotações recuperados.`,
+        `Restauração local em "${store.name}": ${res.ingredients} insumos e ${res.products} produtos.`,
         'info',
       );
     } catch (err) {
@@ -336,17 +340,31 @@ export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
     }
   };
 
-  const history = workspace.backupHistory;
+  const handleResetOfficialSeed = async () => {
+    if (!store) return;
+    setResettingSeed(true);
+    try {
+      await resetStoreToOfficialSeedFs(store, user, storeData);
+      setConfirmSeedReset(false);
+      onNotify(`Base da loja "${store.name}" restaurada para o catálogo oficial.`, 'info');
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    } finally {
+      setResettingSeed(false);
+    }
+  };
+
+  const history = storeData.backupHistory;
 
   return (
     <div className="space-y-8">
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Integração Oficial · Google Sheets, Backup Google Drive, Snapshots JSON e PWA Offline
+            Loja ativa: <strong className="text-slate-700 dark:text-slate-300">{store?.name || '—'}</strong> · Importação Google Sheets, Backup Drive e Snapshots JSON
           </p>
           <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-            Google Sheets, Backup em Nuvem e Offline
+            Sheets &amp; Backup da Loja
           </h1>
         </div>
         <div className="flex items-center gap-2.5 shrink-0">
@@ -358,7 +376,7 @@ export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
               className="inline-flex items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
             >
               <LogOut className="w-3.5 h-3.5" />
-              Desconectar Sheets/Drive
+              Desconectar Google
             </button>
           ) : (
             <GoogleSignInButton
@@ -370,21 +388,21 @@ export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
         </div>
       </div>
 
-      {/* Section 1: Google Sheets Direct Importer */}
+      {/* Section 1: Google Sheets & Local Excel Importer */}
       <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              Importar Base Oficial do Google Sheets
+              Importar Planilha para {store?.name || 'esta loja'}
             </h2>
             <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-              Autorize a leitura da sua planilha oficial para atualizar ingredientes, cotações e produtos diretamente no Cloud Firestore.
+              Lê diretamente do Google Sheets ou de arquivos Excel/CSV locais e mescla cotações na loja selecionada.
             </p>
           </div>
           {googleToken && (
             <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400 shrink-0">
               <CheckCircle2 className="w-4 h-4" />
-              Google Sheets e Drive autorizados
+              Sheets &amp; Drive conectados
             </span>
           )}
         </div>
@@ -404,11 +422,11 @@ export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
             className="inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-700 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap"
           >
             <FileSpreadsheet className="w-4 h-4" />
-            {loadingSheet ? 'Lendo planilha...' : 'Ler Planilha Google'}
+            {loadingSheet ? 'Lendo planilha...' : 'Ler Google Sheets'}
           </button>
           <label className="inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap">
             <HardDrive className="w-4 h-4" />
-            Importar Excel/CSV local
+            Importar Excel/CSV
             <input
               type="file"
               accept=".xlsx,.xls,.csv"
@@ -421,7 +439,7 @@ export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
         {sheetMeta && (
           <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-2">
             <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-              Planilha: {sheetMeta.title} · Abas encontradas:
+              Planilha: {sheetMeta.title} · Abas:
             </span>
             {sheetMeta.tabs.map((tab) => (
               <button
@@ -448,30 +466,17 @@ export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
                   Pré-visualização — {previewImport.sourceLabel}
                 </h3>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  {previewImport.ingredients.length} ingredientes detectados · {previewImport.products.length} produtos · Colunas: {previewImport.detectedColumns.slice(0, 8).join(', ')}
+                  {previewImport.ingredients.length} insumos · {previewImport.products.length} produtos detectados
                 </p>
               </div>
-              <div className="flex items-center gap-3">
-                {user.role === 'admin' && (
-                  <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300">
-                    <input
-                      type="checkbox"
-                      checked={replaceExisting}
-                      onChange={(e) => setReplaceExisting(e.target.checked)}
-                      className="rounded border-slate-300 text-emerald-700"
-                    />
-                    Substituir base atual
-                  </label>
-                )}
-                <button
-                  type="button"
-                  disabled={previewImport.ingredients.length === 0}
-                  onClick={() => setConfirmImportOpen(true)}
-                  className="rounded-lg bg-emerald-700 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap"
-                >
-                  Gravar no Firestore
-                </button>
-              </div>
+              <button
+                type="button"
+                disabled={previewImport.ingredients.length === 0}
+                onClick={() => setConfirmImportOpen(true)}
+                className="rounded-lg bg-emerald-700 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap"
+              >
+                Importar para {store?.name}
+              </button>
             </div>
 
             {previewImport.ingredients.length > 0 && (
@@ -511,16 +516,16 @@ export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
         )}
       </section>
 
-      {/* Section 2: Google Drive Cloud Backup + Local JSON Snapshot */}
+      {/* Section 2: Google Drive + Local JSON Backups */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
         <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
           <div className="flex items-start justify-between gap-4">
             <div>
               <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Backup em Nuvem (Google Drive)
+                Backup no Google Drive
               </h2>
               <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                Envie snapshots completos do Cloud Firestore para seu Google Drive e restaure com verificação SHA-256.
+                Salve e restaure snapshots isolados da loja ativa diretamente no seu Drive.
               </p>
             </div>
             <div className="flex items-center gap-2 shrink-0">
@@ -536,7 +541,7 @@ export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
               )}
               <button
                 type="button"
-                disabled={!googleToken || !workspace.meta}
+                disabled={!googleToken || !store}
                 onClick={() => setConfirmUploadDrive(true)}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap"
               >
@@ -548,11 +553,11 @@ export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
 
           {!googleToken ? (
             <p className="text-xs text-slate-500 dark:text-slate-400 py-4">
-              Clique em <strong>Conectar Sheets &amp; Drive</strong> no topo desta tela para salvar e listar seus backups no Google Drive.
+              Clique em <strong>Conectar Sheets &amp; Drive</strong> no topo desta tela para listar e salvar backups no Google Drive.
             </p>
           ) : driveBackups.length === 0 ? (
             <p className="text-xs text-slate-500 dark:text-slate-400 py-4">
-              Nenhum backup encontrado ainda no Google Drive criado por este aplicativo.
+              Nenhum backup encontrado no Google Drive ainda.
             </p>
           ) : (
             <div className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -567,16 +572,14 @@ export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
                       {f.size ? `${(Number(f.size) / 1024).toFixed(1)} KB` : 'JSON Snapshot'}
                     </div>
                   </div>
-                  {user.role === 'admin' && (
-                    <button
-                      type="button"
-                      onClick={() => setRestoreTarget(f)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
-                    >
-                      <CloudDownload className="w-3.5 h-3.5" />
-                      Restaurar
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => setRestoreTarget(f)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+                  >
+                    <CloudDownload className="w-3.5 h-3.5" />
+                    Restaurar
+                  </button>
                 </div>
               ))}
             </div>
@@ -586,43 +589,52 @@ export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
         <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">
           <div>
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              Snapshot Portátil (.json) &amp; Cache Offline PWA
+              Snapshot Local (.json) &amp; Reset de Catálogo
             </h2>
             <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-              Exporte uma cópia completa local dos dados ou restaure um snapshot salvo no seu computador. O cache IndexedDB mantém o aplicativo funcional offline.
+              Baixe uma cópia portátil da loja ativa ou restaure um arquivo JSON salvo anteriormente.
             </p>
           </div>
 
-          <div className="flex flex-wrap gap-3">
+          <div className="flex flex-wrap gap-2.5">
             <button
               type="button"
-              disabled={!workspace.meta}
+              disabled={!store}
               onClick={() => void handleDownloadJsonSnapshot()}
-              className="inline-flex items-center gap-2 rounded-lg bg-slate-900 dark:bg-slate-100 px-4 py-2 text-xs font-medium text-white dark:text-slate-900 hover:opacity-90 disabled:opacity-50 whitespace-nowrap"
+              className="inline-flex items-center gap-2 rounded-lg bg-slate-900 dark:bg-slate-100 px-3.5 py-2 text-xs font-medium text-white dark:text-slate-900 hover:opacity-90 disabled:opacity-50 whitespace-nowrap"
             >
               <Database className="w-4 h-4" />
               Baixar Snapshot (.json)
             </button>
-            {user.role === 'admin' && (
-              <label className="inline-flex items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap">
-                <Upload className="w-4 h-4" />
-                Restaurar Snapshot Local
-                <input
-                  type="file"
-                  accept=".json"
-                  onChange={(e) => void handlePickLocalJsonRestore(e)}
-                  className="hidden"
-                />
-              </label>
+            <label className="inline-flex items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap">
+              <Upload className="w-4 h-4" />
+              Restaurar JSON Local
+              <input
+                type="file"
+                accept=".json"
+                onChange={(e) => void handlePickLocalJsonRestore(e)}
+                className="hidden"
+              />
+            </label>
+            {(user.role === 'admin_master' || user.role === 'admin') && (
+              <button
+                type="button"
+                disabled={!store}
+                onClick={() => setConfirmSeedReset(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 dark:border-red-900/70 px-3.5 py-2 text-xs font-medium text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 whitespace-nowrap"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Restaurar Base Oficial (114)
+              </button>
             )}
           </div>
 
           <div className="pt-4 border-t border-slate-200 dark:border-slate-800">
             <h3 className="text-xs font-semibold text-slate-800 dark:text-slate-200 mb-2">
-              Histórico de Backups Registrados ({history.length})
+              Histórico de Backups desta Loja ({history.length})
             </h3>
             {history.length === 0 ? (
-              <p className="text-xs text-slate-500">Nenhum backup gerado ainda.</p>
+              <p className="text-xs text-slate-500">Nenhum backup gerado para esta loja ainda.</p>
             ) : (
               <div className="space-y-2 max-h-40 overflow-y-auto">
                 {history.slice(0, 8).map((h) => (
@@ -635,12 +647,12 @@ export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
                         {h.filename}
                       </span>
                       <span className="text-[11px] font-mono text-slate-500">
-                        {h.destination} · {(h.size_bytes / 1024).toFixed(1)} KB · SHA-256:{' '}
-                        {h.checksum_sha256.slice(0, 10)}
+                        {h.destination === 'google_drive' ? 'Google Drive' : 'JSON Local'} ·{' '}
+                        {(h.size_bytes / 1024).toFixed(1)} KB · SHA-256: {h.checksum_sha256.slice(0, 10)}
                       </span>
                     </div>
                     <span className="text-[11px] font-mono text-slate-400 shrink-0 ml-2">
-                      {h.created_at.slice(0, 16)}
+                      {h.created_at.slice(0, 16).replace('T', ' ')}
                     </span>
                   </div>
                 ))}
@@ -650,32 +662,27 @@ export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
         </section>
       </div>
 
-      {/* Mandatory Explicit Confirmation Dialogs */}
+      {/* Confirmation Dialogs */}
       <ConfirmDialog
         open={confirmImportOpen}
-        title="Confirmar importação no Cloud Firestore?"
-        description={
-          replaceExisting
-            ? 'Os registros atuais de ingredientes serão substituídos integralmente em lotes atômicos no Cloud Firestore.'
-            : 'Os ingredientes e cotações identificados serão inseridos ou atualizados no Cloud Firestore com auditoria.'
-        }
+        title={`Importar planilha para "${store?.name || ''}"?`}
+        description="Novos ingredientes serão adicionados e os itens existentes terão suas cotações mensais mescladas nesta loja."
         details={[
           `Origem: ${previewImport?.sourceLabel || ''}`,
-          `Ingredientes a gravar: ${previewImport?.ingredients.length || 0}`,
-          `Produtos identificados: ${previewImport?.products.length || 0}`,
+          `Insumos detectados: ${previewImport?.ingredients.length || 0}`,
+          `Produtos detectados: ${previewImport?.products.length || 0}`,
         ]}
         confirmLabel="Confirmar importação"
-        danger={replaceExisting}
         loading={importing}
-        onConfirm={() => void executeFirestoreImport()}
+        onConfirm={() => void executeImport()}
         onCancel={() => setConfirmImportOpen(false)}
       />
 
       <ConfirmDialog
         open={confirmUploadDrive}
-        title="Criar backup no Google Drive?"
-        description="Um arquivo JSON com o snapshot completo das coleções do Cloud Firestore será salvo no seu Google Drive com verificação SHA-256."
-        confirmLabel="Salvar no Google Drive"
+        title="Salvar backup no Google Drive?"
+        description={`Um arquivo JSON completo da loja "${store?.name || ''}" será enviado ao Google Drive.`}
+        confirmLabel="Enviar ao Drive"
         loading={uploadingDrive}
         onConfirm={() => void handleUploadDriveBackup()}
         onCancel={() => setConfirmUploadDrive(false)}
@@ -683,8 +690,8 @@ export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
 
       <ConfirmDialog
         open={Boolean(restoreTarget)}
-        title="Restaurar banco de dados do Google Drive?"
-        description={`O backup "${restoreTarget?.name || ''}" substituirá todas as categorias, ingredientes, cotações e receitas atuais no Cloud Firestore.`}
+        title={`Restaurar backup na loja "${store?.name || ''}"?`}
+        description={`O arquivo "${restoreTarget?.name || ''}" substituirá categorias, insumos, receitas e produtos apenas na loja ativa.`}
         confirmLabel="Restaurar agora"
         danger
         loading={restoring}
@@ -694,13 +701,24 @@ export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
 
       <ConfirmDialog
         open={Boolean(localRestorePayload)}
-        title="Restaurar snapshot local no Cloud Firestore?"
-        description={`O arquivo "${localRestorePayload?.filename || ''}" substituirá categorias, ingredientes, receitas e produtos atuais no banco de dados.`}
+        title={`Restaurar snapshot local em "${store?.name || ''}"?`}
+        description={`O arquivo "${localRestorePayload?.filename || ''}" substituirá categorias, insumos, receitas e produtos desta loja.`}
         confirmLabel="Restaurar snapshot"
         danger
         loading={restoring}
         onConfirm={() => void handleRestoreFromLocalJson()}
         onCancel={() => setLocalRestorePayload(null)}
+      />
+
+      <ConfirmDialog
+        open={confirmSeedReset}
+        title={`Restaurar base oficial em "${store?.name || ''}"?`}
+        description="Esta ação recria as 10 categorias, os 114 ingredientes oficiais, as 149 fichas técnicas unitárias (1 un) e os 206 produtos do cardápio em 12 abas nesta loja."
+        confirmLabel="Restaurar base oficial"
+        danger
+        loading={resettingSeed}
+        onConfirm={() => void handleResetOfficialSeed()}
+        onCancel={() => setConfirmSeedReset(false)}
       />
     </div>
   );

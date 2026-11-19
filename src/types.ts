@@ -1,4 +1,8 @@
-export type UserRole = 'admin' | 'funcionario';
+export type UserRole = 'admin_master' | 'admin' | 'franqueado';
+
+export type AuthMethod = 'google' | 'password';
+
+export type StoreType = 'matriz' | 'filial' | 'franquia';
 
 export interface AuthUser {
   uid: string;
@@ -6,26 +10,30 @@ export interface AuthUser {
   email: string;
   role: UserRole;
   active: boolean;
+  authMethod: AuthMethod;
+  assignedStoreIds: string[];
   workspaceOwnerId?: string;
   photoURL?: string | null;
   createdAt?: string;
 }
 
-export interface FsWorkspaceMeta {
+export interface StoreDoc {
   id: string;
+  name: string;
+  code: string;
+  city: string;
+  type: StoreType;
+  active: boolean;
   seeded: boolean;
   ownerId: string;
   memberIds: string[];
-  retentionAuditDays: number;
-  retentionAlertsDays: number;
-  retentionBackupsDays: number;
-  lastRetentionRunAt: string | null;
   createdAt?: string;
   updatedAt?: string;
 }
 
 export interface CategoryRow {
   id: string;
+  storeId: string;
   name: string;
   description: string;
   alert_threshold_pct: number;
@@ -36,6 +44,7 @@ export interface CategoryRow {
 
 export interface FsIngredientDoc {
   id: string;
+  storeId: string;
   sku: string;
   name: string;
   categoryId: string;
@@ -93,43 +102,7 @@ export interface CategoryInflationStat {
   avgMomPct: number;
   avg12mPct: number;
   thresholdPct: number;
-}
-
-export interface PriceAlertRow {
-  id: string;
-  ingredient_id: string;
-  ingredient_name: string;
-  sku: string;
-  unit?: string;
-  category_name: string;
-  year_month: string;
-  previous_price: number;
-  current_price: number;
-  variation_pct: number;
-  threshold_pct: number;
-  severity: 'aviso' | 'critico';
-  status: 'aberto' | 'reconhecido' | 'resolvido';
-  notified_channels: string;
-  created_by_uid?: string;
-  created_at: string;
-}
-
-export interface DashboardPayload {
-  latestMonth: string;
-  kpis: {
-    momInflationPct: number;
-    trailing12mInflationPct: number;
-    trackedIngredients: number;
-    openAlerts: number;
-    avgCmvPct: number;
-    productsBelowMargin: number;
-  };
-  monthlySeries: MonthlySeriesPoint[];
-  byCategory: CategoryInflationStat[];
-  topRisers: IngredientMatrixRow[];
-  top12mRisers: IngredientMatrixRow[];
-  alerts: PriceAlertRow[];
-  categories: CategoryRow[];
+  aboveThresholdCount: number;
 }
 
 export interface FsRecipeItem {
@@ -138,12 +111,17 @@ export interface FsRecipeItem {
   unit: string;
   quantity: number;
   lossFactorPct: number;
+  unitCostRef?: number | null;
+  refBasePrice?: number | null;
 }
 
 export interface FsRecipeDoc {
   id: string;
+  storeId: string;
   name: string;
   category: string;
+  subcategory: string;
+  sortOrder: number;
   yieldPortions: number;
   prepMinutes: number;
   laborOverhead: number;
@@ -158,9 +136,13 @@ export interface RecipeItemDetail {
   recipe_id: string;
   ingredient_id: string;
   ingredient_name: string;
+  linked_ingredient_name: string | null;
   unit: string;
   quantity: number;
   loss_factor_pct: number;
+  unit_cost_ref: number | null;
+  ref_base_price: number | null;
+  isLinkedToIngredient: boolean;
   currentUnitPrice: number;
   currentCost: number;
   baseCost: number;
@@ -170,70 +152,141 @@ export interface RecipeDetail {
   id: string;
   name: string;
   category: string;
+  subcategory: string;
+  sortOrder: number;
   yield_portions: number;
   prep_minutes: number;
   labor_overhead: number;
   notes: string;
+  totalWeightGrams: number;
   ingredientsTotal: number;
   totalBatchCost: number;
   costPerPortion: number;
   baseCostPerPortion: number;
   inflation12mPct: number;
+  monthlyCostPerPortion: Record<string, number>;
   items: RecipeItemDetail[];
+  rawDoc: FsRecipeDoc;
 }
 
 export interface FsProductDoc {
   id: string;
+  storeId: string;
   sku: string;
   name: string;
+  category: string;
+  subcategory: string;
+  sortOrder: number;
   recipeId: string | null;
   sellingPrice: number;
   packagingCost: number;
   targetMarginPct: number;
   monthlyVolume: number;
+  monthlyPrices: Record<string, number>;
+  monthlyManualCosts: Record<string, number>;
   ownerId: string;
   memberIds: string[];
+}
+
+export interface ProductMonthCell {
+  yearMonth: string;
+  autoCost: number;
+  manualCost: number | null;
+  effectiveCost: number;
+  isManualCost: boolean;
+  hasCost: boolean;
+  sellingPrice: number;
+  hasPrice: boolean;
+  cmvPct: number;
+  marginValue: number;
+  marginPct: number;
+  belowTarget: boolean;
 }
 
 export interface ProductDetail {
   id: string;
   sku: string;
   name: string;
+  category: string;
+  subcategory: string;
+  sortOrder: number;
   recipe_id: string | null;
   selling_price: number;
+  hasPrice: boolean;
+  hasCost: boolean;
   packaging_cost: number;
   target_margin_pct: number;
   monthly_volume: number;
   recipeCost: number;
   totalCmv: number;
+  cmvPct: number;
+  grossMarginValue: number;
   grossMarginPct: number;
   baseMarginPct: number;
   marginDeltaPts: number;
   suggestedPrice: number;
   monthlyRevenue: number;
   monthlyCmv: number;
+  monthlyProfit: number;
   belowTarget: boolean;
+  hasManualCostLatest: boolean;
+  monthly: Record<string, ProductMonthCell>;
+  rawDoc: FsProductDoc;
 }
 
-export interface TransactionRow {
+export interface CmvMonthlySeriesPoint {
+  yearMonth: string;
+  label: string;
+  avgCost: number;
+  avgSellingPrice: number;
+  avgCmvPct: number;
+  avgMarginPct: number;
+  totalRevenue: number;
+  totalCmv: number;
+  grossProfit: number;
+  pricedCount: number;
+}
+
+export interface InsightItem {
   id: string;
-  transaction_date: string;
-  category_id: string;
-  category_name: string;
-  ingredient_id: string | null;
-  ingredient_name: string | null;
-  user_id: string;
-  user_name: string;
-  type: 'compra' | 'ajuste' | 'receita';
-  quantity: number;
-  unit_amount: number;
-  total_amount: number;
-  notes: string;
-  created_at: string;
+  kind: 'spike' | 'drop' | 'margin_pressure' | 'category_pressure' | 'unpriced';
+  severity: 'critico' | 'atencao' | 'positivo' | 'info';
+  title: string;
+  metricLabel: string;
+  detail: string;
+  category?: string;
+  targetTab: ActiveTab;
+}
+
+export interface DashboardPayload {
+  latestMonth: string;
+  months: string[];
+  kpis: {
+    momInflationPct: number;
+    trailing12mInflationPct: number;
+    trackedIngredients: number;
+    unpricedIngredients: number;
+    outlierIngredientsCount: number;
+    avgCmvPct: number;
+    avgMarginPct: number;
+    monthlyGrossProfit: number;
+    productsBelowMargin: number;
+    pricedProductsCount: number;
+  };
+  monthlySeries: MonthlySeriesPoint[];
+  cmvMonthlySeries: CmvMonthlySeriesPoint[];
+  byCategory: CategoryInflationStat[];
+  topRisers: IngredientMatrixRow[];
+  top12mRisers: IngredientMatrixRow[];
+  topDrops: IngredientMatrixRow[];
+  outliers: IngredientMatrixRow[];
+  insights: InsightItem[];
+  categories: CategoryRow[];
 }
 
 export interface BackupHistoryRow {
   id: string;
+  store_id: string;
   destination: 'google_drive' | 'json_snapshot';
   filename: string;
   size_bytes: number;
@@ -245,6 +298,8 @@ export interface BackupHistoryRow {
 
 export interface AuditLogRow {
   id: string;
+  store_id: string;
+  store_name: string;
   table_name: string;
   record_id: string | null;
   action: string;
@@ -254,25 +309,37 @@ export interface AuditLogRow {
   created_at: string;
 }
 
-export interface WorkspaceCollections {
-  meta: FsWorkspaceMeta | null;
+export interface StoreCollections {
+  store: StoreDoc | null;
   categories: CategoryRow[];
   ingredients: FsIngredientDoc[];
   recipes: FsRecipeDoc[];
   products: FsProductDoc[];
-  alerts: PriceAlertRow[];
-  transactions: TransactionRow[];
   auditLogs: AuditLogRow[];
   backupHistory: BackupHistoryRow[];
-  users: AuthUser[];
+  coreReady?: boolean;
 }
 
 export type ActiveTab =
   | 'overview'
   | 'spreadsheet'
+  | 'cost-charts'
   | 'recipes'
-  | 'alerts'
+  | 'recipes-charts'
+  | 'insights'
   | 'sync'
-  | 'database'
-  | 'infra'
+  | 'logs'
+  | 'stores'
   | 'access';
+
+export const ROLE_LABELS: Record<UserRole, string> = {
+  admin_master: 'Administrador Master',
+  admin: 'Administrador',
+  franqueado: 'Franqueado',
+};
+
+export const STORE_TYPE_LABELS: Record<StoreType, string> = {
+  matriz: 'Matriz',
+  filial: 'Filial',
+  franquia: 'Franquia',
+};

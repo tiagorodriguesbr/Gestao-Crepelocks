@@ -1,123 +1,123 @@
 /**
- * Security rules verification specification for CustoBase Firestore Rules.
- * Covers all 12 adversarial ("Dirty Dozen") payloads from security_spec.md.
- * Run with Firebase Emulator Suite (`firebase emulators:exec`) when testing locally.
+ * Payload-First Security TDD Spec for CustoBase Multi-Store Firestore Rules.
+ * Verifies all 12 Dirty Dozen adversarial vectors return PERMISSION_DENIED.
  */
 
-export interface SecurityTestCase {
+export interface DirtyDozenCase {
   id: number;
   name: string;
-  pillar: string;
-  collectionPath: string;
+  actor: { uid: string; email: string; email_verified: boolean; sign_in_provider: 'google.com' | 'password'; role: string };
   operation: 'get' | 'list' | 'create' | 'update' | 'delete';
-  expected: 'PERMISSION_DENIED';
+  path: string;
   payload?: Record<string, unknown>;
+  expected: 'PERMISSION_DENIED';
 }
 
-export const DIRTY_DOZEN_SECURITY_TESTS: SecurityTestCase[] = [
+export const DIRTY_DOZEN_TESTS: DirtyDozenCase[] = [
   {
     id: 1,
-    name: 'Unverified admin email spoof blocked on users/{uid}',
-    pillar: 'Email Spoofing Guard',
-    collectionPath: 'users/other-user',
-    operation: 'get',
+    name: 'Unverified Email Spoofing against Bootstrapped Master',
+    actor: { uid: 'spoof_uid', email: 'tiago.rodrigues2933@gmail.com', email_verified: false, sign_in_provider: 'password', role: 'none' },
+    operation: 'create',
+    path: '/stores/spoof_store',
+    payload: { id: 'spoof_store', name: 'Spoof', code: 'SPF', city: 'SP', type: 'filial', active: true, seeded: false, ownerId: 'spoof_uid', memberIds: ['spoof_uid'] },
     expected: 'PERMISSION_DENIED',
   },
   {
     id: 2,
-    name: 'Self-assigned admin role blocked on users/{uid} create',
-    pillar: 'Tiered Identity Logic',
-    collectionPath: 'users/employee-1',
-    operation: 'create',
+    name: 'Franchisee Cross-Store Ingredient Read',
+    actor: { uid: 'franq_a', email: 'loja.a@crepelocks.com', email_verified: false, sign_in_provider: 'password', role: 'franqueado' },
+    operation: 'get',
+    path: '/stores/store_b/ingredients/ing_001',
     expected: 'PERMISSION_DENIED',
-    payload: { uid: 'employee-1', name: 'Mallory', email: 'm@example.com', role: 'admin', active: true },
   },
   {
     id: 3,
-    name: 'Role escalation blocked on users/{uid} update',
-    pillar: 'Action-Based Update Pattern',
-    collectionPath: 'users/employee-1',
-    operation: 'update',
+    name: 'Admin Attempting Master-Only Store Creation',
+    actor: { uid: 'admin_1', email: 'admin@crepelocks.com', email_verified: false, sign_in_provider: 'password', role: 'admin' },
+    operation: 'create',
+    path: '/stores/store_unauthorized',
+    payload: { id: 'store_unauthorized', name: 'Nova', code: 'NV', city: 'RJ', type: 'franquia', active: true, seeded: false, ownerId: 'admin_1', memberIds: ['admin_1'] },
     expected: 'PERMISSION_DENIED',
-    payload: { role: 'admin' },
   },
   {
     id: 4,
-    name: 'Shadow ghost field rejected on ingredient update',
-    pillar: 'Validation Blueprints (hasOnly)',
-    collectionPath: 'ingredients/ing-001',
+    name: 'Franchisee Role Self-Escalation',
+    actor: { uid: 'franq_a', email: 'loja.a@crepelocks.com', email_verified: false, sign_in_provider: 'password', role: 'franqueado' },
     operation: 'update',
+    path: '/users/franq_a',
+    payload: { role: 'admin_master' },
     expected: 'PERMISSION_DENIED',
-    payload: { baseCost: 25, isVerified: true },
   },
   {
     id: 5,
-    name: 'Oversized / malformed document ID rejected',
-    pillar: 'Path Variable Hardening',
-    collectionPath: 'ingredients/' + 'a'.repeat(140),
-    operation: 'create',
+    name: 'Shadow Field Injection on Product Update',
+    actor: { uid: 'franq_a', email: 'loja.a@crepelocks.com', email_verified: false, sign_in_provider: 'password', role: 'franqueado' },
+    operation: 'update',
+    path: '/stores/store_a/products/prd_01',
+    payload: { sellingPrice: 39.9, isVerified: true },
     expected: 'PERMISSION_DENIED',
   },
   {
     id: 6,
-    name: 'Negative or zero monetary amount rejected on transaction create',
-    pillar: 'Validation Blueprints (Boundary Limits)',
-    collectionPath: 'transactions/tx-neg',
+    name: 'Document ID Poisoning (>128 chars / invalid chars)',
+    actor: { uid: 'master_1', email: 'tiago.rodrigues2933@gmail.com', email_verified: true, sign_in_provider: 'google.com', role: 'admin_master' },
     operation: 'create',
+    path: '/stores/matriz/ingredients/bad$id$poison',
+    payload: { id: 'bad$id$poison' },
     expected: 'PERMISSION_DENIED',
-    payload: { quantity: 0, unitAmount: -10, totalAmount: -10 },
   },
   {
     id: 7,
-    name: 'Client-forged createdAt timestamp rejected',
-    pillar: 'Temporal Integrity (request.time)',
-    collectionPath: 'auditLogs/log-forged',
+    name: 'Client Timestamp Forgery on Category Create',
+    actor: { uid: 'franq_a', email: 'loja.a@crepelocks.com', email_verified: false, sign_in_provider: 'password', role: 'franqueado' },
     operation: 'create',
+    path: '/stores/store_a/categories/cat_99',
+    payload: { id: 'cat_99', storeId: 'store_a', createdAt: '2020-01-01T00:00:00Z' },
     expected: 'PERMISSION_DENIED',
-    payload: { createdAt: '2020-01-01T00:00:00Z' },
   },
   {
     id: 8,
-    name: 'Author userId spoofing rejected on transaction create',
-    pillar: 'Identity Integrity',
-    collectionPath: 'transactions/tx-spoof',
-    operation: 'create',
+    name: 'Audit Log Immutability Breach Attempt',
+    actor: { uid: 'master_1', email: 'tiago.rodrigues2933@gmail.com', email_verified: true, sign_in_provider: 'google.com', role: 'admin_master' },
+    operation: 'update',
+    path: '/stores/matriz/auditLogs/log_1',
+    payload: { summary: 'Altered log' },
     expected: 'PERMISSION_DENIED',
-    payload: { userId: 'another-uid' },
   },
   {
     id: 9,
-    name: 'Non-admin update on resolved alert blocked',
-    pillar: 'Terminal State Locking',
-    collectionPath: 'alerts/al-resolved',
-    operation: 'update',
+    name: 'Audit Log Email Spoofing',
+    actor: { uid: 'franq_a', email: 'loja.a@crepelocks.com', email_verified: false, sign_in_provider: 'password', role: 'franqueado' },
+    operation: 'create',
+    path: '/stores/store_a/auditLogs/log_spoof',
+    payload: { id: 'log_spoof', storeId: 'store_a', userId: 'franq_a', userEmail: 'tiago.rodrigues2933@gmail.com' },
     expected: 'PERMISSION_DENIED',
-    payload: { status: 'aberto' },
   },
   {
     id: 10,
-    name: 'Audit log mutation permanently denied',
-    pillar: 'Immutable Audit Trail',
-    collectionPath: 'auditLogs/log-1',
+    name: 'Negative Selling Price Injection',
+    actor: { uid: 'franq_a', email: 'loja.a@crepelocks.com', email_verified: false, sign_in_provider: 'password', role: 'franqueado' },
     operation: 'update',
+    path: '/stores/store_a/products/prd_01',
+    payload: { sellingPrice: -15.5 },
     expected: 'PERMISSION_DENIED',
-    payload: { summary: 'tampered' },
   },
   {
     id: 11,
-    name: 'Cross-user PII profile read denied for non-admin',
-    pillar: 'PII Isolation',
-    collectionPath: 'users/other-uid',
+    name: 'PII Leak Reading Another User Profile',
+    actor: { uid: 'franq_a', email: 'loja.a@crepelocks.com', email_verified: false, sign_in_provider: 'password', role: 'franqueado' },
     operation: 'get',
+    path: '/users/franq_b',
     expected: 'PERMISSION_DENIED',
   },
   {
     id: 12,
-    name: 'Unbounded memberIds array (> 25) rejected',
-    pillar: 'Total Array Guarding',
-    collectionPath: 'categories/cat-dos',
+    name: 'Orphan Subcollection Write Without Parent Store',
+    actor: { uid: 'admin_1', email: 'admin@crepelocks.com', email_verified: false, sign_in_provider: 'password', role: 'admin' },
     operation: 'create',
+    path: '/stores/ghost_store/ingredients/ing_orphan',
+    payload: { id: 'ing_orphan', storeId: 'ghost_store', name: 'Orphan' },
     expected: 'PERMISSION_DENIED',
-    payload: { memberIds: Array.from({ length: 30 }, (_, i) => `u${i}`) },
   },
 ];

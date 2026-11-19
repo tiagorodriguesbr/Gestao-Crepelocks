@@ -9,40 +9,54 @@ import {
   X,
   AlertTriangle,
   Layers,
+  CalendarPlus,
+  BarChart3,
 } from 'lucide-react';
 import { formatCurrencyBRL, formatMonthShort, formatPercentSigned } from '../lib/api';
 import { computeIngredientMatrix } from '../lib/analytics';
 import {
+  addMonthColumnFs,
   createIngredientFs,
   deleteIngredientFs,
-  upsertMonthlyQuotationFs,
+  upsertIngredientPriceFs,
 } from '../lib/firestoreStore';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import type {
+  ActiveTab,
   AuthUser,
   CategoryRow,
   FsIngredientDoc,
-  FsWorkspaceMeta,
   IngredientMatrixRow,
+  StoreDoc,
 } from '../types';
 
 interface SpreadsheetViewProps {
   user: AuthUser;
-  meta: FsWorkspaceMeta | null;
+  store: StoreDoc | null;
   categories: CategoryRow[];
   ingredients: FsIngredientDoc[];
   loading: boolean;
+  onNavigate: (tab: ActiveTab) => void;
   onExportPdf: (months: string[], rows: IngredientMatrixRow[]) => void;
   onExportExcel: (months: string[], rows: IngredientMatrixRow[]) => void;
   onNotify: (msg: string, tone?: 'info' | 'warn' | 'error') => void;
 }
 
+function nextYearMonth(ym: string): string {
+  const [yStr, mStr] = ym.split('-');
+  const y = Number(yStr);
+  const m = Number(mStr);
+  if (m >= 12) return `${y + 1}-01`;
+  return `${y}-${String(m + 1).padStart(2, '0')}`;
+}
+
 export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
   user,
-  meta,
+  store,
   categories,
   ingredients,
   loading,
+  onNavigate,
   onExportPdf,
   onExportExcel,
   onNotify,
@@ -52,6 +66,7 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
   const [startMonth, setStartMonth] = useState('2025-12');
   const [endMonth, setEndMonth] = useState('2026-11');
   const [groupByCategory, setGroupByCategory] = useState(true);
+  const [showAllMonths, setShowAllMonths] = useState(false);
 
   const [editingCell, setEditingCell] = useState<{ ingId: string; ym: string } | null>(null);
   const [editValue, setEditValue] = useState('');
@@ -59,7 +74,6 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
 
   const [showNewIng, setShowNewIng] = useState(false);
   const [newIng, setNewIng] = useState({
-    sku: '',
     name: '',
     categoryId: '',
     unit: 'kg',
@@ -70,12 +84,7 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
   });
   const [deleteTarget, setDeleteTarget] = useState<IngredientMatrixRow | null>(null);
   const [deleting, setDeleting] = useState(false);
-
-  useEffect(() => {
-    if (!newIng.categoryId && categories.length > 0) {
-      setNewIng((prev) => ({ ...prev, categoryId: categories[0].id }));
-    }
-  }, [categories, newIng.categoryId]);
+  const [addingMonth, setAddingMonth] = useState(false);
 
   const { months, allMonths, rows } = useMemo(
     () =>
@@ -87,6 +96,18 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
       }),
     [ingredients, search, categoryId, startMonth, endMonth],
   );
+
+  useEffect(() => {
+    if (allMonths.length > 0 && endMonth < allMonths[allMonths.length - 1]) {
+      setEndMonth(allMonths[allMonths.length - 1]);
+    }
+  }, [allMonths, endMonth]);
+
+  useEffect(() => {
+    if (!newIng.categoryId && categories.length > 0) {
+      setNewIng((prev) => ({ ...prev, categoryId: categories[0].id }));
+    }
+  }, [categories, newIng.categoryId]);
 
   const ingDocMap = useMemo(() => {
     const m = new Map<string, FsIngredientDoc>();
@@ -100,7 +121,7 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
   };
 
   const commitEdit = async () => {
-    if (!editingCell || !meta) return;
+    if (!editingCell || !store) return;
     const ingDoc = ingDocMap.get(editingCell.ingId);
     if (!ingDoc) return;
     const numeric = Number(editValue.replace(',', '.'));
@@ -110,22 +131,9 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
     }
     setSavingCell(true);
     try {
-      const resp = await upsertMonthlyQuotationFs({
-        user,
-        meta,
-        ingredient: ingDoc,
-        yearMonth: editingCell.ym,
-        unitPrice: numeric,
-      });
+      await upsertIngredientPriceFs(store, user, ingDoc, editingCell.ym, numeric);
       setEditingCell(null);
-      if (resp.alertTriggered && resp.variationPct !== null) {
-        onNotify(
-          `Cotação gravada. Alerta automático disparado: variação de ${formatPercentSigned(resp.variationPct)} acima da margem!`,
-          'warn',
-        );
-      } else {
-        onNotify('Cotação mensal sincronizada no Cloud Firestore.', 'info');
-      }
+      onNotify(`Cotação de ${ingDoc.name} (${formatMonthShort(editingCell.ym)}) atualizada.`, 'info');
     } catch (err) {
       onNotify((err as Error).message, 'error');
     } finally {
@@ -133,32 +141,45 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
     }
   };
 
+  const handleOpenNextMonth = async () => {
+    if (!store || allMonths.length === 0) return;
+    const lastYm = allMonths[allMonths.length - 1];
+    const targetYm = nextYearMonth(lastYm);
+    setAddingMonth(true);
+    try {
+      await addMonthColumnFs(store, user, ingredients, targetYm, lastYm);
+      setEndMonth(targetYm);
+      onNotify(`Competência ${formatMonthShort(targetYm)} aberta com base em ${formatMonthShort(lastYm)}.`, 'info');
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    } finally {
+      setAddingMonth(false);
+    }
+  };
+
   const handleCreateIngredient = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!meta) return;
-    const cat = categories.find((c) => c.id === newIng.categoryId);
-    if (!cat) {
-      onNotify('Selecione uma categoria válida.', 'error');
+    if (!store) return;
+    const parsedInitial = newIng.initialPrice.trim()
+      ? Number(newIng.initialPrice.replace(',', '.'))
+      : null;
+    if (parsedInitial !== null && !(parsedInitial > 0)) {
+      onNotify('Informe um custo inicial positivo ou deixe em branco.', 'error');
       return;
     }
     try {
-      await createIngredientFs({
-        user,
-        meta,
-        category: cat,
-        existingCount: ingredients.length,
-        sku: newIng.sku || undefined,
+      await createIngredientFs(store, user, categories, ingredients, {
         name: newIng.name,
+        categoryId: newIng.categoryId,
         unit: newIng.unit,
-        supplier: newIng.supplier || 'Fornecedor Oficial',
+        supplier: newIng.supplier || 'Planilha Oficial',
         packageSize: Number(newIng.packageSize) || 1,
         alertThresholdPct: Number(newIng.alertThresholdPct) || 5,
-        initialPrice: Number(newIng.initialPrice.replace(',', '.')),
-        yearMonth: endMonth || '2026-11',
+        initialPrice: parsedInitial,
+        yearMonth: endMonth || allMonths[allMonths.length - 1] || '2026-11',
       });
       setShowNewIng(false);
       setNewIng({
-        sku: '',
         name: '',
         categoryId: categories[0]?.id || '',
         unit: 'kg',
@@ -167,23 +188,20 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
         alertThresholdPct: '5',
         initialPrice: '',
       });
-      onNotify('Ingrediente oficial cadastrado no Cloud Firestore.', 'info');
+      onNotify('Ingrediente adicionado à planilha da loja.', 'info');
     } catch (err) {
       onNotify((err as Error).message, 'error');
     }
   };
 
   const handleDelete = async () => {
-    if (!deleteTarget || !meta) return;
+    if (!deleteTarget || !store) return;
+    const ingDoc = ingDocMap.get(deleteTarget.id);
+    if (!ingDoc) return;
     setDeleting(true);
     try {
-      await deleteIngredientFs({
-        user,
-        meta,
-        ingredientId: deleteTarget.id,
-        ingredientName: deleteTarget.name,
-      });
-      onNotify(`Ingrediente "${deleteTarget.name}" removido com auditoria registrada.`, 'info');
+      await deleteIngredientFs(store, user, ingDoc);
+      onNotify(`Ingrediente "${deleteTarget.name}" removido da loja ${store.name}.`, 'info');
       setDeleteTarget(null);
     } catch (err) {
       onNotify((err as Error).message, 'error');
@@ -192,7 +210,7 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
     }
   };
 
-  const visibleColumns = months.slice(-6);
+  const visibleColumns = showAllMonths ? months : months.slice(-6);
   const totalCols = visibleColumns.length + 6;
 
   const groupedRows = useMemo(() => {
@@ -220,12 +238,10 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
       <td className="py-2.5 pl-5 pr-3">
         <div className="font-medium text-slate-900 dark:text-slate-100">{row.name}</div>
         <div className="text-[11px] text-slate-500 dark:text-slate-400">
-          {row.sku} · {!groupByCategory ? `${row.category_name} · ` : ''}Teto {row.alert_threshold_pct.toFixed(1)}%
+          {row.sku} · {!groupByCategory ? `${row.category_name} · ` : ''}Limite {row.alert_threshold_pct.toFixed(1)}%
         </div>
       </td>
-      <td className="py-2.5 px-2.5 font-mono text-slate-500 dark:text-slate-400">
-        {row.unit}
-      </td>
+      <td className="py-2.5 px-2.5 font-mono text-slate-500 dark:text-slate-400">{row.unit}</td>
       <td className="py-2.5 px-2.5 text-right font-mono tabular-nums font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
         {row.base_cost !== null ? (
           formatCurrencyBRL(row.base_cost)
@@ -276,7 +292,7 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
                 title={
                   price !== undefined
                     ? 'Clique para editar cotação mensal'
-                    : 'Clique para lançar a primeira cotação e definir o Custo Base'
+                    : 'Clique para lançar a primeira cotação'
                 }
                 className={`rounded px-1.5 py-1 text-right hover:bg-emerald-50 dark:hover:bg-emerald-950/50 transition-colors ${
                   price !== undefined
@@ -330,18 +346,14 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
         )}
       </td>
       <td className="py-2.5 pl-2 pr-5 text-right">
-        {user.role === 'admin' ? (
-          <button
-            type="button"
-            onClick={() => setDeleteTarget(row)}
-            title="Excluir ingrediente (Admin)"
-            className="p-1.5 rounded text-slate-400 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/50 transition-colors"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-          </button>
-        ) : (
-          <span className="text-[11px] text-slate-400">Edição</span>
-        )}
+        <button
+          type="button"
+          onClick={() => setDeleteTarget(row)}
+          title="Excluir ingrediente desta loja"
+          className="p-1.5 rounded text-slate-400 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/50 transition-colors"
+        >
+          <Trash2 className="w-3.5 h-3.5" />
+        </button>
       </td>
     </tr>
   );
@@ -351,7 +363,7 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Planilha Editável em Tempo Real · Clique em qualquer cotação para atualizar no Cloud Firestore
+            {store?.name || 'Loja'} · Clique em qualquer célula mensal para editar a cotação
           </p>
           <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
             Planilha de Custos e Cotações Mensais
@@ -360,11 +372,28 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
             type="button"
+            onClick={() => onNavigate('cost-charts')}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+          >
+            <BarChart3 className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
+            Ver Gráficos
+          </button>
+          <button
+            type="button"
+            disabled={!store || addingMonth}
+            onClick={() => void handleOpenNextMonth()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+          >
+            <CalendarPlus className="w-4 h-4 text-slate-600 dark:text-slate-300" />
+            {addingMonth ? 'Abrindo...' : '+ Próximo Mês'}
+          </button>
+          <button
+            type="button"
             onClick={() => onExportExcel(months, rows)}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
           >
             <FileSpreadsheet className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
-            Excel (.xlsx)
+            Excel
           </button>
           <button
             type="button"
@@ -372,11 +401,11 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
           >
             <FileText className="w-4 h-4 text-slate-600 dark:text-slate-300" />
-            PDF Comparativo
+            PDF
           </button>
           <button
             type="button"
-            disabled={!meta}
+            disabled={!store || categories.length === 0}
             onClick={() => setShowNewIng(true)}
             className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap"
           >
@@ -386,7 +415,7 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
         </div>
       </div>
 
-      {/* Quick Search & Category / Date Filters */}
+      {/* Filters */}
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
         <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
           <div className="md:col-span-4 relative">
@@ -422,7 +451,7 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
               onChange={(e) => setStartMonth(e.target.value)}
               className="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2 text-xs font-mono text-slate-900 dark:text-slate-100 focus:border-emerald-600 focus:outline-none"
             >
-              {(allMonths.length > 0 ? allMonths : ['2025-12']).map((m) => (
+              {allMonths.map((m) => (
                 <option key={m} value={m}>
                   {formatMonthShort(m)}
                 </option>
@@ -435,7 +464,7 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
               onChange={(e) => setEndMonth(e.target.value)}
               className="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2 text-xs font-mono text-slate-900 dark:text-slate-100 focus:border-emerald-600 focus:outline-none"
             >
-              {(allMonths.length > 0 ? allMonths : ['2026-11']).map((m) => (
+              {allMonths.map((m) => (
                 <option key={m} value={m}>
                   {formatMonthShort(m)}
                 </option>
@@ -445,16 +474,26 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
         </div>
       </div>
 
-      {/* High-Density Editable Cost Spreadsheet */}
+      {/* Spreadsheet Grid */}
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
           <span>
-            Exibindo <strong className="text-slate-800 dark:text-slate-200">{rows.length}</strong> ingredientes em{' '}
+            Exibindo <strong className="text-slate-800 dark:text-slate-200">{rows.length}</strong> insumos em{' '}
             <strong className="text-slate-800 dark:text-slate-200">{groupedRows.length}</strong> categorias
-            {unpricedCount > 0 ? ` · ${unpricedCount} aguardando cotação` : ''} · Últimos {visibleColumns.length} meses
-            no grid ({months.length} no Excel)
+            {unpricedCount > 0 ? ` · ${unpricedCount} sem cotação` : ''} · {visibleColumns.length} colunas mensais
           </span>
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowAllMonths((v) => !v)}
+              className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                showAllMonths
+                  ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300'
+                  : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+              }`}
+            >
+              {showAllMonths ? `Todos (${months.length}m)` : 'Últimos 6m'}
+            </button>
             <button
               type="button"
               onClick={() => setGroupByCategory((v) => !v)}
@@ -467,16 +506,15 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
               <Layers className="w-3.5 h-3.5" />
               Agrupar por categoria
             </button>
-            <span className="hidden md:inline font-mono">Firestore · BRL</span>
           </div>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                <th className="py-3 pl-5 pr-3 min-w-[220px]">Ingrediente Oficial</th>
+                <th className="py-3 pl-5 pr-3 min-w-[220px]">Ingrediente</th>
                 <th className="py-3 px-2.5">Un.</th>
-                <th className="py-3 px-2.5 text-right whitespace-nowrap">Custo Base (R$)</th>
+                <th className="py-3 px-2.5 text-right whitespace-nowrap">Custo Base</th>
                 {visibleColumns.map((ym) => (
                   <th key={ym} className="py-3 px-2.5 text-right font-mono whitespace-nowrap">
                     {formatMonthShort(ym)}
@@ -499,7 +537,7 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
               ) : rows.length === 0 ? (
                 <tr>
                   <td colSpan={totalCols} className="py-12 text-center text-slate-500">
-                    Nenhum ingrediente corresponde aos filtros aplicados.
+                    Nenhum ingrediente encontrado nesta loja para os filtros selecionados.
                   </td>
                 </tr>
               ) : groupByCategory ? (
@@ -543,7 +581,7 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
           <div className="w-full max-w-lg rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xl">
             <div className="flex items-center justify-between mb-5">
               <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Cadastrar Ingrediente Oficial
+                Cadastrar Ingrediente ({store?.name})
               </h2>
               <button
                 type="button"
@@ -553,33 +591,19 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <form onSubmit={handleCreateIngredient} className="space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div className="sm:col-span-2">
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Nome do Ingrediente
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={newIng.name}
-                    onChange={(e) => setNewIng({ ...newIng, name: e.target.value })}
-                    placeholder="Ex: Farinha de Amêndoas"
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-slate-100"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    SKU (opcional)
-                  </label>
-                  <input
-                    type="text"
-                    value={newIng.sku}
-                    onChange={(e) => setNewIng({ ...newIng, sku: e.target.value })}
-                    placeholder="ING-115"
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono text-slate-900 dark:text-slate-100"
-                  />
-                </div>
+            <form onSubmit={(e) => void handleCreateIngredient(e)} className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Nome do Ingrediente
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={newIng.name}
+                  onChange={(e) => setNewIng({ ...newIng, name: e.target.value })}
+                  placeholder="Ex: Farinha de Amêndoas"
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-slate-100"
+                />
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -602,7 +626,7 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Fornecedor Oficial
+                    Fornecedor
                   </label>
                   <input
                     type="text"
@@ -633,13 +657,12 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Custo Base (R$)
+                    Custo Base (opcional)
                   </label>
                   <input
                     type="number"
                     step="0.0001"
                     min="0.0001"
-                    required
                     value={newIng.initialPrice}
                     onChange={(e) => setNewIng({ ...newIng, initialPrice: e.target.value })}
                     placeholder="24.90"
@@ -648,7 +671,7 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Margem Alerta (%)
+                    Limite Variação (%)
                   </label>
                   <input
                     type="number"
@@ -684,8 +707,8 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
 
       <ConfirmDialog
         open={Boolean(deleteTarget)}
-        title="Excluir ingrediente oficial?"
-        description={`A remoção de "${deleteTarget?.name || ''}" eliminará o documento e suas cotações históricas no Cloud Firestore, registrando o evento na trilha de auditoria.`}
+        title="Excluir ingrediente desta loja?"
+        description={`A remoção de "${deleteTarget?.name || ''}" eliminará o insumo e suas cotações históricas na loja ${store?.name || ''}.`}
         confirmLabel="Excluir definitivamente"
         danger
         loading={deleting}

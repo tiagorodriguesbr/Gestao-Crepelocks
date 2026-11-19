@@ -3,16 +3,18 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
 import {
-  BarChart3,
+  LayoutDashboard,
   Table2,
+  TrendingUp,
   ChefHat,
-  Bell,
+  PieChart,
+  Sparkles,
   Cloud,
-  Database,
-  Globe,
+  ScrollText,
+  Building2,
   Shield,
   Moon,
   Sun,
@@ -22,12 +24,14 @@ import {
   LogOut,
   Clock,
 } from 'lucide-react';
-import { auth, BOOTSTRAPPED_ADMIN_EMAIL } from './lib/firebase';
+import { auth } from './lib/firebase';
 import { signOutFirebase } from './lib/googleWorkspace';
 import {
-  ensureUserProfileAndSeed,
-  subscribeWorkspaceData,
-  upsertMonthlyQuotationFs,
+  ensureUserAndBootstrapStores,
+  subscribeNetworkMeta,
+  subscribeStoreData,
+  syncOfficialMenuCatalogFs,
+  upsertIngredientPriceFs,
 } from './lib/firestoreStore';
 import {
   computeDashboardPayload,
@@ -38,44 +42,50 @@ import { formatCurrencyBRL } from './lib/api';
 import { exportComparativePdf, exportFinancialExcel } from './lib/exporters';
 import { OverviewView } from './views/OverviewView';
 import { SpreadsheetView } from './views/SpreadsheetView';
+import { CostChartsView } from './views/CostChartsView';
 import { RecipesCmvView } from './views/RecipesCmvView';
-import { AlertsView } from './views/AlertsView';
+import { RecipesChartsView } from './views/RecipesChartsView';
+import { InsightsView } from './views/InsightsView';
 import { SyncBackupView } from './views/SyncBackupView';
-import { DatabaseAuditView } from './views/DatabaseAuditView';
-import { InfraCloudView } from './views/InfraCloudView';
+import { ActivityLogsView } from './views/ActivityLogsView';
+import { StoresManagementView } from './views/StoresManagementView';
 import { AccessMfaView } from './views/AccessMfaView';
 import { LoginScreen } from './components/LoginScreen';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import type { ActiveTab, AuthUser, WorkspaceCollections } from './types';
+import { ROLE_LABELS, STORE_TYPE_LABELS } from './types';
+import type { ActiveTab, AuthUser, StoreCollections, StoreDoc } from './types';
 
-const NAV_ITEMS: Array<{
+interface NavDef {
   id: ActiveTab;
   label: string;
   icon: React.ComponentType<{ className?: string }>;
-}> = [
-  { id: 'overview', label: 'Visão Geral', icon: BarChart3 },
+  masterOnly?: boolean;
+}
+
+const NAV_ITEMS: NavDef[] = [
+  { id: 'overview', label: 'Visão Geral', icon: LayoutDashboard },
   { id: 'spreadsheet', label: 'Planilha de Custos', icon: Table2 },
+  { id: 'cost-charts', label: 'Gráficos de Custos', icon: TrendingUp },
   { id: 'recipes', label: 'Receitas e CMV', icon: ChefHat },
-  { id: 'alerts', label: 'Alertas e Margens', icon: Bell },
+  { id: 'recipes-charts', label: 'Gráficos de CMV', icon: PieChart },
+  { id: 'insights', label: 'Insights & Variações', icon: Sparkles },
   { id: 'sync', label: 'Sheets & Backup', icon: Cloud },
-  { id: 'database', label: 'Firestore & Auditoria', icon: Database },
-  { id: 'infra', label: 'Deploy & Hosting', icon: Globe },
+  { id: 'logs', label: 'Logs de Atividade', icon: ScrollText },
+  { id: 'stores', label: 'Lojas & Replicação', icon: Building2, masterOnly: true },
   { id: 'access', label: 'Acessos e Equipe', icon: Shield },
 ];
 
-const EMPTY_WORKSPACE: WorkspaceCollections = {
-  meta: null,
+const EMPTY_STORE_DATA: StoreCollections = {
+  store: null,
   categories: [],
   ingredients: [],
   recipes: [],
   products: [],
-  alerts: [],
-  transactions: [],
   auditLogs: [],
   backupHistory: [],
-  users: [],
+  coreReady: false,
 };
 
 function CustoBaseApp() {
@@ -83,25 +93,38 @@ function CustoBaseApp() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [dark, setDark] = useState(false);
 
-  // Firebase Auth & Firestore Workspace State
+  // Firebase Auth & Network State
   const [authReady, setAuthReady] = useState(false);
+  const [firebaseEmail, setFirebaseEmail] = useState<string | null>(null);
   const [user, setUser] = useState<AuthUser | null>(null);
+  const [unprovisioned, setUnprovisioned] = useState(false);
   const [seeding, setSeeding] = useState(false);
-  const [workspace, setWorkspace] = useState<WorkspaceCollections>(EMPTY_WORKSPACE);
-  const [snapshotsLoaded, setSnapshotsLoaded] = useState(false);
+
+  // Multi-Store State
+  const [stores, setStores] = useState<StoreDoc[]>([]);
+  const [users, setUsers] = useState<AuthUser[]>([]);
+  const [networkReady, setNetworkReady] = useState(false);
+  const [selectedStoreId, setSelectedStoreId] = useState<string>(() => {
+    try {
+      return localStorage.getItem('custobase_active_store') || 'matriz';
+    } catch {
+      return 'matriz';
+    }
+  });
+  const [storeData, setStoreData] = useState<StoreCollections>(EMPTY_STORE_DATA);
+  const [storeLoading, setStoreLoading] = useState(true);
+  const [syncingOfficialSheets, setSyncingOfficialSheets] = useState(false);
+  const autoSyncedStoresRef = useRef<Set<string>>(new Set());
+
+  // Toast Notification
+  const [toast, setToast] = useState<{ msg: string; tone: 'info' | 'warn' | 'error' } | null>(null);
 
   // Quick Quotation Modal
-  const [quoteModalOpen, setQuoteModalOpen] = useState(false);
-  const [quoteForm, setQuoteForm] = useState({
-    ingredientId: '',
-    yearMonth: '2026-11',
-    unitPrice: '',
-    notes: '',
-  });
-  const [savingQuote, setSavingQuote] = useState(false);
-
-  // Notification Toast
-  const [toast, setToast] = useState<{ msg: string; tone: 'info' | 'warn' | 'error' } | null>(null);
+  const [showQuickQuote, setShowQuickQuote] = useState(false);
+  const [quickIngId, setQuickIngId] = useState('');
+  const [quickMonth, setQuickMonth] = useState('2026-11');
+  const [quickPrice, setQuickPrice] = useState('');
+  const [savingQuick, setSavingQuick] = useState(false);
 
   const notify = useCallback((msg: string, tone: 'info' | 'warn' | 'error' = 'info') => {
     setToast({ msg, tone });
@@ -113,226 +136,361 @@ function CustoBaseApp() {
     return () => clearTimeout(t);
   }, [toast]);
 
+  // Theme initialization
   useEffect(() => {
-    document.documentElement.classList.toggle('dark', dark);
-  }, [dark]);
+    try {
+      const saved = localStorage.getItem('custobase_theme');
+      const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+      const useDark = saved ? saved === 'dark' : prefersDark;
+      setDark(useDark);
+      document.documentElement.classList.toggle('dark', useDark);
+    } catch {
+      // ignore
+    }
+  }, []);
 
-  // Listen to Firebase Auth state & initialize Firestore user/seed + real-time listeners
+  const toggleDark = () => {
+    const next = !dark;
+    setDark(next);
+    document.documentElement.classList.toggle('dark', next);
+    try {
+      localStorage.setItem('custobase_theme', next ? 'dark' : 'light');
+    } catch {
+      // ignore
+    }
+  };
+
+  // Auth listener & bootstrap
   useEffect(() => {
-    let unsubFirestore: (() => void) | null = null;
-    let cancelled = false;
-
     const unsubAuth = onAuthStateChanged(auth, async (fbUser) => {
-      if (unsubFirestore) {
-        unsubFirestore();
-        unsubFirestore = null;
-      }
-
       if (!fbUser) {
-        if (!cancelled) {
-          setUser(null);
-          setWorkspace(EMPTY_WORKSPACE);
-          setSnapshotsLoaded(false);
-          setAuthReady(true);
-        }
+        setUser(null);
+        setFirebaseEmail(null);
+        setUnprovisioned(false);
+        setStores([]);
+        setUsers([]);
+        setStoreData(EMPTY_STORE_DATA);
+        setNetworkReady(false);
+        setStoreLoading(false);
+        setAuthReady(true);
         return;
       }
 
-      if (!cancelled) {
-        setSeeding(true);
-      }
-
+      setFirebaseEmail(fbUser.email);
+      setSeeding(true);
       try {
-        const { profile, meta, justSeeded } = await ensureUserProfileAndSeed(fbUser);
-        if (cancelled) return;
-
-        setUser(profile);
-        setWorkspace((prev) => ({ ...prev, meta }));
-        setAuthReady(true);
-        setSeeding(false);
-
-        if (justSeeded) {
-          notify(
-            'Base oficial inicializada no Cloud Firestore: 10 categorias e 114 ingredientes carregados.',
-            'info',
-          );
-        }
-
-        if (profile.active) {
-          unsubFirestore = subscribeWorkspaceData(
-            profile,
-            (partial) => {
-              if (!cancelled) {
-                setWorkspace((prev) => ({ ...prev, ...partial }));
-                setSnapshotsLoaded(true);
-              }
-            },
-            (err) => {
-              if (!cancelled) {
-                notify(`Sincronização Firestore: ${err.message}`, 'error');
-              }
-            },
-          );
+        const res = await ensureUserAndBootstrapStores(fbUser);
+        if (!res.profile) {
+          setUser(null);
+          setUnprovisioned(true);
+        } else {
+          setUnprovisioned(false);
+          setUser(res.profile);
+          if (res.migratedFromLegacy) {
+            notify('Seus dados anteriores foram migrados automaticamente para a Loja Matriz.', 'info');
+          } else if (res.justSeeded) {
+            notify('Loja Matriz inicializada com os 114 ingredientes oficiais e receitas.', 'info');
+          }
         }
       } catch (err) {
-        if (!cancelled) {
-          setSeeding(false);
-          setAuthReady(true);
-          notify((err as Error).message, 'error');
-        }
+        notify((err as Error).message || 'Erro ao inicializar sua conta.', 'error');
+      } finally {
+        setSeeding(false);
+        setAuthReady(true);
       }
     });
 
-    return () => {
-      cancelled = true;
-      unsubAuth();
-      if (unsubFirestore) unsubFirestore();
-    };
+    return () => unsubAuth();
   }, [notify]);
 
-  // Derived analytics (instant reactive recalculation from live Firestore snapshots)
-  const matrixFull = useMemo(
-    () => computeIngredientMatrix(workspace.ingredients),
-    [workspace.ingredients],
+  // Subscribe to accessible stores & users
+  useEffect(() => {
+    if (!user || !user.active) {
+      setStores([]);
+      setUsers([]);
+      setNetworkReady(false);
+      return;
+    }
+
+    const unsub = subscribeNetworkMeta(
+      user,
+      ({ stores: nextStores, users: nextUsers }) => {
+        setStores(nextStores);
+        setUsers(nextUsers);
+        setNetworkReady(true);
+      },
+      (err) => {
+        notify(`Erro de sincronização de rede: ${err.message}`, 'error');
+      },
+    );
+
+    return () => unsub();
+  }, [user, notify]);
+
+  // Resolve active store safely
+  const activeStore = useMemo(() => {
+    if (stores.length === 0) return null;
+    return stores.find((s) => s.id === selectedStoreId) || stores[0];
+  }, [stores, selectedStoreId]);
+
+  const handleSelectStore = useCallback((storeId: string) => {
+    setSelectedStoreId(storeId);
+    try {
+      localStorage.setItem('custobase_active_store', storeId);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  // Subscribe to the active store's isolated collections
+  useEffect(() => {
+    if (!user || !user.active || !activeStore) {
+      setStoreData(EMPTY_STORE_DATA);
+      setStoreLoading(false);
+      return;
+    }
+
+    setStoreLoading(true);
+    const unsub = subscribeStoreData(
+      activeStore,
+      user,
+      (data) => {
+        setStoreData(data);
+        if (data.coreReady) {
+          setStoreLoading(false);
+        }
+      },
+      (err) => {
+        notify(`Erro ao carregar dados da loja "${activeStore.name}": ${err.message}`, 'error');
+        setStoreLoading(false);
+      },
+    );
+
+    return () => unsub();
+  }, [user, activeStore, notify]);
+
+  // One-time transparent upgrade: embed all 149 official technical sheets + 206 linked products
+  // into existing live stores (like Loja Matriz) automatically without requiring any manual button
+  useEffect(() => {
+    if (!storeData.coreReady || !activeStore || !user || !user.active) return;
+    if (storeData.ingredients.length === 0) return;
+
+    const hasOfficialSheets = storeData.recipes.some((r) => r.id.startsWith('rec_cms_'));
+    if (hasOfficialSheets) return;
+
+    const storageKey = `custobase_official_sheets_v2_${activeStore.id}`;
+    if (autoSyncedStoresRef.current.has(activeStore.id)) return;
+    try {
+      if (localStorage.getItem(storageKey) === 'done') return;
+    } catch {
+      // ignore storage restrictions
+    }
+
+    autoSyncedStoresRef.current.add(activeStore.id);
+    setSyncingOfficialSheets(true);
+
+    void syncOfficialMenuCatalogFs(
+      activeStore,
+      user,
+      storeData.ingredients,
+      storeData.recipes,
+      storeData.products,
+      'upgrade_official',
+    )
+      .then((res) => {
+        try {
+          localStorage.setItem(storageKey, 'done');
+        } catch {
+          // ignore
+        }
+        notify(
+          `${res.updatedRecipes} fichas técnicas unitárias integradas automaticamente em "${activeStore.name}".`,
+          'info',
+        );
+      })
+      .catch((err) => {
+        autoSyncedStoresRef.current.delete(activeStore.id);
+        notify(
+          `Falha ao atualizar as fichas técnicas em "${activeStore.name}": ${(err as Error).message}`,
+          'warn',
+        );
+      })
+      .finally(() => {
+        setSyncingOfficialSheets(false);
+      });
+  }, [
+    storeData.coreReady,
+    storeData.ingredients,
+    storeData.recipes,
+    storeData.products,
+    activeStore,
+    user,
+    notify,
+  ]);
+
+  // Guard master-only tab
+  useEffect(() => {
+    if (user && user.role !== 'admin_master' && activeTab === 'stores') {
+      setActiveTab('overview');
+    }
+  }, [user, activeTab]);
+
+  // Computed Analytics for Active Store
+  const dashboard = useMemo(() => {
+    if (!activeStore) return null;
+    return computeDashboardPayload({
+      categories: storeData.categories,
+      ingredients: storeData.ingredients,
+      recipes: storeData.recipes,
+      products: storeData.products,
+    });
+  }, [activeStore, storeData.categories, storeData.ingredients, storeData.recipes, storeData.products]);
+
+  const matrix = useMemo(
+    () => computeIngredientMatrix(storeData.ingredients),
+    [storeData.ingredients],
   );
 
   const recipesComputed = useMemo(
-    () =>
-      computeRecipesAndProducts(
-        workspace.recipes,
-        workspace.products,
-        workspace.ingredients,
-      ),
-    [workspace.recipes, workspace.products, workspace.ingredients],
+    () => computeRecipesAndProducts(storeData.recipes, storeData.products, storeData.ingredients),
+    [storeData.recipes, storeData.products, storeData.ingredients],
   );
 
-  const dashboard = useMemo(() => {
-    if (!snapshotsLoaded && workspace.ingredients.length === 0) return null;
-    return computeDashboardPayload({
-      categories: workspace.categories,
-      ingredients: workspace.ingredients,
-      recipes: workspace.recipes,
-      products: workspace.products,
-      alerts: workspace.alerts,
-    });
-  }, [workspace, snapshotsLoaded]);
-
+  // Sync quick quotation defaults
   useEffect(() => {
-    if (matrixFull.rows.length > 0 && !quoteForm.ingredientId) {
-      setQuoteForm((prev) => ({ ...prev, ingredientId: matrixFull.rows[0].id }));
+    if (storeData.ingredients.length > 0 && !storeData.ingredients.some((i) => i.id === quickIngId)) {
+      setQuickIngId(storeData.ingredients[0].id);
     }
-  }, [matrixFull.rows, quoteForm.ingredientId]);
+    if (matrix.allMonths.length > 0) {
+      setQuickMonth(matrix.allMonths[matrix.allMonths.length - 1]);
+    }
+  }, [storeData.ingredients, matrix.allMonths, quickIngId]);
 
-  const handleSaveQuickQuote = async (e: React.FormEvent) => {
+  const handleQuickQuoteSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user || !workspace.meta) return;
-    const ingDoc = workspace.ingredients.find((i) => i.id === quoteForm.ingredientId);
-    const numeric = Number(quoteForm.unitPrice.replace(',', '.'));
-    if (!ingDoc || !(numeric > 0)) {
-      notify('Selecione o ingrediente e informe um preço positivo.', 'error');
+    if (!user || !activeStore) return;
+    const ing = storeData.ingredients.find((i) => i.id === quickIngId);
+    if (!ing) return;
+    const val = Number(quickPrice.replace(',', '.'));
+    if (!(val > 0)) {
+      notify('Informe um preço válido maior que zero.', 'error');
       return;
     }
-    setSavingQuote(true);
+    setSavingQuick(true);
     try {
-      const resp = await upsertMonthlyQuotationFs({
-        user,
-        meta: workspace.meta,
-        ingredient: ingDoc,
-        yearMonth: quoteForm.yearMonth,
-        unitPrice: numeric,
-        notes: quoteForm.notes,
-      });
-      setQuoteModalOpen(false);
-      setQuoteForm((prev) => ({ ...prev, unitPrice: '', notes: '' }));
-      if (resp.alertTriggered && resp.variationPct !== null) {
-        notify(
-          `Cotação registrada! Alerta automático disparado (+${resp.variationPct.toFixed(2)}% acima da margem).`,
-          'warn',
-        );
-      } else {
-        notify('Cotação mensal sincronizada no Cloud Firestore.', 'info');
-      }
+      await upsertIngredientPriceFs(activeStore, user, ing, quickMonth, val);
+      setShowQuickQuote(false);
+      setQuickPrice('');
+      notify(`Cotação de "${ing.name}" (${quickMonth}) salva em ${activeStore.name}.`, 'info');
     } catch (err) {
       notify((err as Error).message, 'error');
     } finally {
-      setSavingQuote(false);
+      setSavingQuick(false);
     }
   };
 
-  const handleSignOut = async () => {
-    await signOutFirebase();
-    notify('Sessão encerrada com segurança.', 'info');
+  const handleExportPdf = (customMonths?: string[], customRows?: typeof matrix.rows) => {
+    exportComparativePdf({
+      storeName: activeStore?.name || 'Loja',
+      months: customMonths || matrix.months,
+      rows: customRows || matrix.rows,
+      dashboard,
+      products: recipesComputed.products,
+    });
+    notify('Relatório PDF gerado.', 'info');
   };
 
+  const handleExportExcel = (customMonths?: string[], customRows?: typeof matrix.rows) => {
+    exportFinancialExcel({
+      storeName: activeStore?.name || 'Loja',
+      months: customMonths || matrix.months,
+      rows: customRows || matrix.rows,
+      dashboard,
+      recipes: recipesComputed.recipes,
+      products: recipesComputed.products,
+    });
+    notify('Planilha Excel (.xlsx) exportada com projeção de custos e CMV.', 'info');
+  };
+
+  const handleLogout = async () => {
+    await signOutFirebase();
+    setActiveTab('overview');
+  };
+
+  // Loading Splash
   if (!authReady || seeding) {
     return (
-      <div className="min-h-screen flex flex-col items-center justify-center bg-slate-50 dark:bg-slate-950 p-6 text-center gap-2">
-        <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-          {seeding ? 'Sincronizando base oficial no Cloud Firestore...' : 'Verificando sessão Firebase...'}
-        </div>
-        <div className="text-xs text-slate-500">
-          {seeding
-            ? 'Preparando categorias, 114 ingredientes oficiais e histórico de 12 meses.'
-            : 'Conectando ao cache offline e autenticação Google.'}
-        </div>
+      <div className="min-h-screen flex flex-col items-center justify-center bg-slate-50 dark:bg-slate-950 p-6">
+        <div className="w-9 h-9 rounded-full border-2 border-emerald-700 border-t-transparent animate-spin" />
+        <p className="mt-4 text-sm font-medium text-slate-700 dark:text-slate-300">
+          {seeding ? 'Preparando estrutura multi-loja...' : 'Conectando ao CustoBase...'}
+        </p>
       </div>
     );
   }
 
-  if (!user) {
-    return <LoginScreen />;
-  }
-
-  if (!user.active) {
-    return (
-      <LoginScreen blockedMessage="Sua conta está temporariamente desativada. Entre em contato com o Administrador." />
-    );
-  }
-
-  // Pending workspace invitation screen for new non-admin Google accounts
-  const isWaitingForAdmin =
-    snapshotsLoaded &&
-    !workspace.meta &&
-    user.role !== 'admin' &&
-    workspace.categories.length === 0;
-
-  if (isWaitingForAdmin) {
+  // Signed in via Google/Auth, but not provisioned by Master yet
+  if (unprovisioned) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 p-6">
-        <div className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 space-y-5">
-          <div className="flex items-start gap-3">
-            <Clock className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-            <div>
-              <h1 className="text-lg font-bold text-slate-900 dark:text-slate-100">
-                Aguardando Liberação do Administrador
-              </h1>
-              <p className="mt-1.5 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                Sua conta Google foi registrada com perfil <strong>Funcionário</strong>. Peça ao Administrador ({BOOTSTRAPPED_ADMIN_EMAIL}) para clicar em <strong>Liberar Acesso</strong> na aba <em>Acessos e Equipe</em>.
-              </p>
-            </div>
+        <div className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 space-y-4">
+          <div className="w-10 h-10 rounded-lg bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-900 flex items-center justify-center text-amber-700 dark:text-amber-400">
+            <Clock className="w-5 h-5" />
           </div>
-          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 text-xs font-mono text-slate-600 dark:text-slate-300 space-y-1">
-            <div>E-mail: {user.email}</div>
-            <div className="truncate">UID: {user.uid}</div>
-          </div>
+          <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">
+            Acesso Não Provisionado
+          </h1>
+          <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+            A conta <strong className="font-mono text-slate-900 dark:text-slate-200">{firebaseEmail}</strong> ainda não foi liberada no CustoBase. Solicite ao <strong>Administrador Master</strong> a criação do seu acesso por e-mail e senha.
+          </p>
           <button
             type="button"
-            onClick={() => void handleSignOut()}
-            className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+            onClick={() => void handleLogout()}
+            className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
           >
-            <LogOut className="w-3.5 h-3.5" />
-            Sair e usar outra conta Google
+            <LogOut className="w-4 h-4" />
+            Voltar para o Login
           </button>
         </div>
       </div>
     );
   }
 
-  const currentNav = NAV_ITEMS.find((n) => n.id === activeTab) || NAV_ITEMS[0];
-  const loadingData = !snapshotsLoaded && workspace.ingredients.length === 0;
+  // Not Signed In
+  if (!user) {
+    return <LoginScreen />;
+  }
+
+  // Account Deactivated
+  if (!user.active) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 p-6">
+        <div className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 space-y-4">
+          <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">
+            Conta Desativada
+          </h1>
+          <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+            Seu acesso ({user.email}) está temporariamente suspenso. Entre em contato com o Administrador Master.
+          </p>
+          <button
+            type="button"
+            onClick={() => void handleLogout()}
+            className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-slate-900 dark:bg-slate-100 px-4 py-2 text-xs font-semibold text-white dark:text-slate-900"
+          >
+            <LogOut className="w-4 h-4" />
+            Sair da conta
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const visibleNavItems = NAV_ITEMS.filter(
+    (item) => !item.masterOnly || user.role === 'admin_master',
+  );
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex">
+    <div className="min-h-screen flex bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
       {/* Mobile Sidebar Backdrop */}
       {sidebarOpen && (
         <div
@@ -341,39 +499,77 @@ function CustoBaseApp() {
         />
       )}
 
-      {/* Left Sidebar (256px desktop fixed) */}
+      {/* Left Sidebar */}
       <aside
-        className={`fixed inset-y-0 left-0 z-40 w-64 border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col transition-transform duration-200 lg:static lg:translate-x-0 ${
+        className={`fixed inset-y-0 left-0 z-40 w-64 border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col transition-transform duration-200 lg:translate-x-0 ${
           sidebarOpen ? 'translate-x-0' : '-translate-x-full'
         }`}
       >
-        <div className="h-16 px-5 flex items-center justify-between border-b border-slate-200 dark:border-slate-800 shrink-0">
-          <button
-            type="button"
-            onClick={() => {
-              setActiveTab('overview');
-              setSidebarOpen(false);
-            }}
-            className="text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap"
-          >
-            CustoBase
-          </button>
+        {/* Brand */}
+        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+          <div>
+            <span className="text-base font-bold tracking-tight text-slate-900 dark:text-slate-100">
+              CustoBase
+            </span>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              Custos, Receitas &amp; CMV
+            </p>
+          </div>
           <button
             type="button"
             onClick={() => setSidebarOpen(false)}
+            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 lg:hidden"
             aria-label="Fechar menu"
-            className="lg:hidden p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto" aria-label="Navegação principal">
-          {NAV_ITEMS.map((item) => {
+        {/* Active Store Switcher */}
+        <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40">
+          <label className="block text-[10px] font-semibold uppercase tracking-wider text-slate-500 mb-1.5">
+            Loja Ativa
+          </label>
+          {stores.length > 1 ? (
+            <select
+              aria-label="Selecionar loja ativa"
+              value={activeStore?.id || ''}
+              onChange={(e) => handleSelectStore(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100 focus:border-emerald-600 focus:outline-none"
+            >
+              {stores.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name} ({s.code})
+                </option>
+              ))}
+            </select>
+          ) : activeStore ? (
+            <div className="flex items-center justify-between gap-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
+              <span className="truncate">{activeStore.name}</span>
+              <span className="font-mono text-[10px] text-slate-500 shrink-0">
+                {activeStore.code}
+              </span>
+            </div>
+          ) : (
+            <p className="text-xs text-slate-500">
+              {networkReady ? 'Nenhuma loja vinculada' : 'Carregando lojas...'}
+            </p>
+          )}
+          {activeStore && (
+            <p className="mt-1 text-[10px] text-slate-500 truncate">
+              {STORE_TYPE_LABELS[activeStore.type]}
+              {activeStore.city ? ` · ${activeStore.city}` : ''}
+            </p>
+          )}
+        </div>
+
+        {/* Navigation Links */}
+        <nav className="flex-1 overflow-y-auto px-3 py-3 space-y-1">
+          {visibleNavItems.map((item) => {
             const Icon = item.icon;
-            const isActive = activeTab === item.id;
-            const alertCount =
-              item.id === 'alerts' && dashboard ? dashboard.kpis.openAlerts : 0;
+            const active = activeTab === item.id;
+            const label =
+              item.id === 'access' && user.role !== 'admin_master' ? 'Meu Acesso' : item.label;
             return (
               <button
                 key={item.id}
@@ -382,256 +578,255 @@ function CustoBaseApp() {
                   setActiveTab(item.id);
                   setSidebarOpen(false);
                 }}
-                className={`w-full flex items-center justify-between gap-2.5 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap ${
-                  isActive
-                    ? 'bg-emerald-50 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
-                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100/80 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-slate-100'
+                className={`w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
+                  active
+                    ? 'bg-emerald-700 text-white'
+                    : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/70'
                 }`}
               >
-                <span className="flex items-center gap-2.5 truncate">
-                  <Icon className="w-4 h-4 shrink-0" />
-                  <span className="truncate">{item.label}</span>
-                </span>
-                {alertCount > 0 && (
-                  <span className="font-mono text-xs font-semibold text-red-700 dark:text-red-400 tabular-nums">
-                    {alertCount}
-                  </span>
-                )}
+                <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-white' : 'text-slate-400'}`} />
+                <span className="truncate">{label}</span>
               </button>
             );
           })}
         </nav>
 
-        <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-3 shrink-0">
-          <PWAInstallButton compact />
-          <div className="flex items-center justify-between gap-2">
-            <div className="min-w-0">
-              <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                {user.name}
-              </div>
-              <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                {user.role === 'admin' ? 'Administrador' : 'Funcionário'} · Google Auth
-              </div>
-            </div>
-            <div className="flex items-center gap-1 shrink-0">
-              <button
-                type="button"
-                onClick={() => setDark((d) => !d)}
-                aria-label="Alternar tema claro ou escuro"
-                className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100"
-              >
-                {dark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleSignOut()}
-                aria-label="Sair da conta Google"
-                title="Sair da conta Google"
-                className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100"
-              >
-                <LogOut className="w-4 h-4" />
-              </button>
-            </div>
+        {/* User Footer */}
+        <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+          <div className="min-w-0">
+            <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+              {user.name}
+            </p>
+            <p className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400 truncate">
+              {ROLE_LABELS[user.role]}
+            </p>
+            <p className="text-[10px] font-mono text-slate-500 truncate">{user.email}</p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={toggleDark}
+              className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              {dark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+              {dark ? 'Claro' : 'Escuro'}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-red-700 hover:border-red-200 dark:hover:border-red-900 whitespace-nowrap"
+              title="Sair"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              Sair
+            </button>
           </div>
         </div>
       </aside>
 
-      {/* Main Content Area */}
-      <div className="flex-1 min-w-0 flex flex-col">
-        <header className="h-16 px-6 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-6 shrink-0 sticky top-0 z-20">
+      {/* Main Content Shell */}
+      <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
+        {/* Top Utility Bar */}
+        <header className="sticky top-0 z-20 h-14 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur px-4 sm:px-6 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setSidebarOpen(true)}
-              aria-label="Abrir navegação"
-              className="lg:hidden p-2 -ml-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              className="p-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 lg:hidden"
+              aria-label="Abrir menu"
             >
               <Menu className="w-5 h-5" />
             </button>
-            <div className="flex items-center gap-2 text-sm text-slate-500 dark:text-slate-400 truncate">
-              <span className="hidden sm:inline">CustoBase</span>
-              <span className="hidden sm:inline" aria-hidden="true">/</span>
-              <span className="font-medium text-slate-900 dark:text-slate-100 truncate">
-                {currentNav.label}
+            <div className="hidden sm:flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 truncate">
+              <Building2 className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400 shrink-0" />
+              <span className="font-semibold text-slate-800 dark:text-slate-200 truncate">
+                {activeStore?.name || 'Sem loja selecionada'}
               </span>
+              {activeStore && (
+                <span className="font-mono text-[11px] text-slate-400">({activeStore.code})</span>
+              )}
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
-            <button
-              type="button"
-              disabled={!workspace.meta || matrixFull.rows.length === 0}
-              onClick={() => setQuoteModalOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
-            >
-              <Plus className="w-4 h-4" />
-              Nova Cotação
-            </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <OfflineIndicator />
+            <div className="hidden md:block">
+              <PWAInstallButton />
+            </div>
+            {activeStore && storeData.ingredients.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowQuickQuote(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 whitespace-nowrap"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Lançar Cotação
+              </button>
+            )}
           </div>
         </header>
 
-        {toast && (
-          <div
-            role="status"
-            className={`mx-6 mt-4 rounded-lg border px-4 py-2.5 text-xs font-medium flex items-center justify-between gap-3 ${
-              toast.tone === 'error'
-                ? 'border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/60 text-red-800 dark:text-red-200'
-                : toast.tone === 'warn'
-                  ? 'border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/60 text-amber-900 dark:text-amber-200'
-                  : 'border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/60 text-emerald-900 dark:text-emerald-200'
-            }`}
-          >
-            <span>{toast.msg}</span>
-            <button
-              type="button"
-              onClick={() => setToast(null)}
-              aria-label="Dispensar aviso"
-              className="opacity-70 hover:opacity-100"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        )}
+        {/* Main Workspace */}
+        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto">
+          {networkReady && !activeStore && activeTab !== 'stores' && activeTab !== 'access' ? (
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-10 text-center space-y-3">
+              <Building2 className="w-8 h-8 text-slate-400 mx-auto" />
+              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                Nenhuma loja atribuída ao seu perfil
+              </h2>
+              <p className="text-xs text-slate-500 max-w-md mx-auto">
+                Solicite ao Administrador Master a vinculação de uma ou mais lojas ao seu usuário.
+              </p>
+            </div>
+          ) : (
+            <>
+              {activeTab === 'overview' && (
+                <OverviewView
+                  store={activeStore}
+                  dashboard={dashboard}
+                  products={recipesComputed.products}
+                  loading={storeLoading}
+                  onNavigate={setActiveTab}
+                  onExportPdf={() => handleExportPdf()}
+                  onExportExcel={() => handleExportExcel()}
+                />
+              )}
 
-        <main className="flex-1 p-6 lg:p-8 max-w-[1440px] w-full mx-auto">
-          {activeTab === 'overview' && (
-            <OverviewView
-              dashboard={dashboard}
-              loading={loadingData}
-              onNavigate={setActiveTab}
-              onExportPdf={() =>
-                exportComparativePdf({
-                  months: matrixFull.months,
-                  rows: matrixFull.rows,
-                  dashboard,
-                  products: recipesComputed.products,
-                  alerts: dashboard?.alerts,
-                })
-              }
-              onExportExcel={() =>
-                exportFinancialExcel({
-                  months: matrixFull.months,
-                  rows: matrixFull.rows,
-                  dashboard,
-                  recipes: recipesComputed.recipes,
-                  products: recipesComputed.products,
-                  alerts: dashboard?.alerts,
-                })
-              }
-            />
-          )}
+              {activeTab === 'spreadsheet' && (
+                <SpreadsheetView
+                  user={user}
+                  store={activeStore}
+                  categories={storeData.categories}
+                  ingredients={storeData.ingredients}
+                  loading={storeLoading}
+                  onNavigate={setActiveTab}
+                  onExportPdf={(m, r) => handleExportPdf(m, r)}
+                  onExportExcel={(m, r) => handleExportExcel(m, r)}
+                  onNotify={notify}
+                />
+              )}
 
-          {activeTab === 'spreadsheet' && (
-            <SpreadsheetView
-              user={user}
-              meta={workspace.meta}
-              categories={workspace.categories}
-              ingredients={workspace.ingredients}
-              loading={loadingData}
-              onExportPdf={(months, rows) =>
-                exportComparativePdf({
-                  months,
-                  rows,
-                  dashboard,
-                  products: recipesComputed.products,
-                })
-              }
-              onExportExcel={(months, rows) =>
-                exportFinancialExcel({
-                  months,
-                  rows,
-                  dashboard,
-                  recipes: recipesComputed.recipes,
-                  products: recipesComputed.products,
-                  alerts: dashboard?.alerts,
-                })
-              }
-              onNotify={notify}
-            />
-          )}
+              {activeTab === 'cost-charts' && (
+                <CostChartsView
+                  store={activeStore}
+                  dashboard={dashboard}
+                  matrixRows={matrix.rows}
+                  ingredients={storeData.ingredients}
+                  loading={storeLoading}
+                  onNavigate={setActiveTab}
+                />
+              )}
 
-          {activeTab === 'recipes' && (
-            <RecipesCmvView
-              user={user}
-              meta={workspace.meta}
-              recipes={recipesComputed.recipes}
-              products={recipesComputed.products}
-              loading={loadingData}
-              onNotify={notify}
-            />
-          )}
+              {activeTab === 'recipes' && (
+                <RecipesCmvView
+                  user={user}
+                  store={activeStore}
+                  months={recipesComputed.months}
+                  ingredients={storeData.ingredients}
+                  rawRecipes={storeData.recipes}
+                  recipes={recipesComputed.recipes}
+                  products={recipesComputed.products}
+                  loading={storeLoading}
+                  syncingOfficial={syncingOfficialSheets}
+                  onNavigate={setActiveTab}
+                  onNotify={notify}
+                />
+              )}
 
-          {activeTab === 'alerts' && (
-            <AlertsView
-              user={user}
-              meta={workspace.meta}
-              alerts={workspace.alerts}
-              categories={workspace.categories}
-              ingredients={workspace.ingredients}
-              loading={loadingData}
-              onNotify={notify}
-            />
-          )}
+              {activeTab === 'recipes-charts' && (
+                <RecipesChartsView
+                  store={activeStore}
+                  months={recipesComputed.months}
+                  products={recipesComputed.products}
+                  cmvMonthlySeries={recipesComputed.cmvMonthlySeries}
+                  loading={storeLoading}
+                  onNavigate={setActiveTab}
+                />
+              )}
 
-          {activeTab === 'sync' && (
-            <SyncBackupView user={user} workspace={workspace} onNotify={notify} />
-          )}
+              {activeTab === 'insights' && (
+                <InsightsView
+                  user={user}
+                  store={activeStore}
+                  dashboard={dashboard}
+                  categories={storeData.categories}
+                  ingredients={storeData.ingredients}
+                  loading={storeLoading}
+                  onNavigate={setActiveTab}
+                  onNotify={notify}
+                />
+              )}
 
-          {activeTab === 'database' && (
-            <DatabaseAuditView user={user} workspace={workspace} onNotify={notify} />
-          )}
+              {activeTab === 'sync' && (
+                <SyncBackupView user={user} storeData={storeData} onNotify={notify} />
+              )}
 
-          {activeTab === 'infra' && (
-            <InfraCloudView workspace={workspace} onNotify={notify} />
-          )}
+              {activeTab === 'logs' && (
+                <ActivityLogsView
+                  user={user}
+                  store={activeStore}
+                  logs={storeData.auditLogs}
+                  loading={storeLoading}
+                  onNotify={notify}
+                />
+              )}
 
-          {activeTab === 'access' && (
-            <AccessMfaView
-              user={user}
-              meta={workspace.meta}
-              users={workspace.users}
-              onSignOut={() => void handleSignOut()}
-              onNotify={notify}
-            />
+              {activeTab === 'stores' && user.role === 'admin_master' && (
+                <StoresManagementView
+                  user={user}
+                  stores={stores}
+                  users={users}
+                  activeStoreId={activeStore?.id || ''}
+                  onSelectStore={handleSelectStore}
+                  onNotify={notify}
+                />
+              )}
+
+              {activeTab === 'access' && (
+                <AccessMfaView user={user} users={users} stores={stores} onNotify={notify} />
+              )}
+            </>
           )}
         </main>
       </div>
 
-      {/* Quick Monthly Quotation Modal */}
-      {quoteModalOpen && (
+      {/* Quick Quotation Modal */}
+      {showQuickQuote && activeStore && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4"
           role="dialog"
           aria-modal="true"
         >
           <div className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xl">
-            <div className="flex items-center justify-between mb-5">
-              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Lançar Cotação Mensal
-              </h2>
+            <div className="flex items-center justify-between mb-4">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                  Lançamento Rápido de Cotação
+                </h2>
+                <p className="text-xs text-slate-500">Loja: {activeStore.name}</p>
+              </div>
               <button
                 type="button"
-                onClick={() => setQuoteModalOpen(false)}
-                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                onClick={() => setShowQuickQuote(false)}
+                className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <form onSubmit={handleSaveQuickQuote} className="space-y-4">
+            <form onSubmit={(e) => void handleQuickQuoteSubmit(e)} className="space-y-4">
               <div>
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Ingrediente Oficial
+                  Ingrediente
                 </label>
                 <select
-                  required
-                  value={quoteForm.ingredientId}
-                  onChange={(e) => setQuoteForm({ ...quoteForm, ingredientId: e.target.value })}
+                  value={quickIngId}
+                  onChange={(e) => setQuickIngId(e.target.value)}
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-slate-100"
                 >
-                  {matrixFull.rows.map((r) => (
-                    <option key={r.id} value={r.id}>
-                      {r.name} ({r.category_name} · {r.unit}) — Atual:{' '}
-                      {r.currentPrice !== null ? formatCurrencyBRL(r.currentPrice) : 'Sem cotação'}
+                  {storeData.ingredients.map((i) => (
+                    <option key={i.id} value={i.id}>
+                      {i.name} ({i.categoryName})
+                      {i.baseCost !== null ? ` — ${formatCurrencyBRL(i.baseCost)}` : ''}
                     </option>
                   ))}
                 </select>
@@ -639,62 +834,46 @@ function CustoBaseApp() {
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Mês de Competência
+                    Competência (AAAA-MM)
                   </label>
-                  <select
-                    value={quoteForm.yearMonth}
-                    onChange={(e) => setQuoteForm({ ...quoteForm, yearMonth: e.target.value })}
+                  <input
+                    type="month"
+                    required
+                    value={quickMonth}
+                    onChange={(e) => setQuickMonth(e.target.value)}
                     className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono text-slate-900 dark:text-slate-100"
-                  >
-                    {(matrixFull.months.length > 0 ? matrixFull.months : ['2026-11']).map((m) => (
-                      <option key={m} value={m}>
-                        {m}
-                      </option>
-                    ))}
-                  </select>
+                  />
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Novo Preço Unitário (R$)
+                    Preço Unitário (R$)
                   </label>
                   <input
                     type="number"
                     step="0.0001"
                     min="0.0001"
                     required
-                    placeholder="0.00"
-                    value={quoteForm.unitPrice}
-                    onChange={(e) => setQuoteForm({ ...quoteForm, unitPrice: e.target.value })}
+                    value={quickPrice}
+                    onChange={(e) => setQuickPrice(e.target.value)}
+                    placeholder="25.90"
                     className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono text-slate-900 dark:text-slate-100"
                   />
                 </div>
               </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Observação / Motivo do reajuste
-                </label>
-                <input
-                  type="text"
-                  placeholder="Ex: Reajuste tabela fornecedor novembro"
-                  value={quoteForm.notes}
-                  onChange={(e) => setQuoteForm({ ...quoteForm, notes: e.target.value })}
-                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-slate-100"
-                />
-              </div>
               <div className="flex items-center justify-end gap-3 pt-2">
                 <button
                   type="button"
-                  onClick={() => setQuoteModalOpen(false)}
+                  onClick={() => setShowQuickQuote(false)}
                   className="rounded-lg border border-slate-300 dark:border-slate-700 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-200"
                 >
                   Cancelar
                 </button>
                 <button
                   type="submit"
-                  disabled={savingQuote}
-                  className="rounded-lg bg-emerald-700 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-800 disabled:opacity-60"
+                  disabled={savingQuick}
+                  className="rounded-lg bg-emerald-700 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-800 disabled:opacity-50"
                 >
-                  {savingQuote ? 'Gravando...' : 'Salvar Cotação'}
+                  {savingQuick ? 'Salvando...' : 'Gravar Cotação'}
                 </button>
               </div>
             </form>
@@ -702,7 +881,29 @@ function CustoBaseApp() {
         </div>
       )}
 
-      <OfflineIndicator />
+      {/* Floating Toast */}
+      {toast && (
+        <div
+          role="status"
+          className={`fixed bottom-5 right-5 z-50 max-w-md rounded-xl border px-4 py-3 text-xs font-medium shadow-lg flex items-center gap-3 ${
+            toast.tone === 'error'
+              ? 'border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950 text-red-800 dark:text-red-200'
+              : toast.tone === 'warn'
+                ? 'border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950 text-amber-800 dark:text-amber-200'
+                : 'border-emerald-200 dark:border-emerald-900 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100'
+          }`}
+        >
+          <span className="leading-relaxed">{toast.msg}</span>
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 shrink-0"
+            aria-label="Fechar aviso"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
     </div>
   );
 }

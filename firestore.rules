@@ -25,46 +25,70 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function isVerified() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+    // Verified Google sessions OR Master-provisioned Email/Password sessions
+    function isAuthorizedSession() {
+      return isSignedIn() && (
+        request.auth.token.email_verified == true ||
+        request.auth.token.firebase.sign_in_provider == 'password'
+      );
     }
 
     function isOwner(uid) {
-      return isVerified() && request.auth.uid == uid;
+      return isAuthorizedSession() && request.auth.uid == uid;
     }
 
-    function isBootstrappedAdmin() {
-      return isVerified() && request.auth.token.email == 'tiago.rodrigues2933@gmail.com';
+    // Bootstrapped Master strictly requires verified Google email match (immune to email spoofing)
+    function isBootstrappedMaster() {
+      return isSignedIn() &&
+        request.auth.token.email_verified == true &&
+        request.auth.token.email == 'tiago.rodrigues2933@gmail.com';
     }
 
-    function isAdmin() {
-      return isBootstrappedAdmin() || (
-        isVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+    function isMaster() {
+      return isBootstrappedMaster() || (
+        isAuthorizedSession() &&
+        exists(/databases/$(database)/documents/masters/$(request.auth.uid))
       );
     }
 
-    function isWorkspaceMember() {
-      return isAdmin() || (
-        isVerified() &&
-        exists(/databases/$(database)/documents/workspaceMeta/default) &&
-        request.auth.uid in get(/databases/$(database)/documents/workspaceMeta/default).data.memberIds
+    function isAdminOrMaster() {
+      return isMaster() || (
+        isAuthorizedSession() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }
 
-    function isValidWorkspaceOwnerId(oid) {
-      return (isAdmin() && oid == request.auth.uid) || (
-        exists(/databases/$(database)/documents/workspaceMeta/default) &&
-        oid == get(/databases/$(database)/documents/workspaceMeta/default).data.ownerId
-      );
+    function storeExists(storeId) {
+      return exists(/databases/$(database)/documents/stores/$(storeId));
+    }
+
+    function isStoreMember(storeId) {
+      return isAuthorizedSession() &&
+        storeExists(storeId) &&
+        (
+          isAdminOrMaster() ||
+          request.auth.uid in get(/databases/$(database)/documents/stores/$(storeId)).data.memberIds
+        );
+    }
+
+    function isValidStoreOwnerId(storeId, oid) {
+      return storeExists(storeId) &&
+        oid == get(/databases/$(database)/documents/stores/$(storeId)).data.ownerId;
     }
 
     function isValidMemberList(list) {
       return list is list &&
         list.size() >= 1 &&
-        list.size() <= 25 &&
+        list.size() <= 50 &&
         list[0] is string &&
         list[0].size() >= 1 &&
         list[0].size() <= 128;
+    }
+
+    function isValidStoreIdList(list) {
+      return list is list &&
+        list.size() <= 30 &&
+        (list.size() == 0 || (list[0] is string && list[0].size() >= 1 && list[0].size() <= 128));
     }
 
     function isValidString(val, minLen, maxLen) {
@@ -80,7 +104,7 @@ service cloud.firestore {
     }
 
     // ==================== ENTITY VALIDATION BLUEPRINTS ====================
-    function isValidAdminMarker(data) {
+    function isValidRoleMarker(data) {
       return data.keys().hasAll(['uid', 'email', 'grantedBy', 'createdAt']) &&
         data.keys().hasOnly(['uid', 'email', 'grantedBy', 'createdAt']) &&
         isValidId(data.uid) &&
@@ -90,51 +114,55 @@ service cloud.firestore {
     }
 
     function isValidUserProfile(data) {
-      return data.keys().hasAll(['uid', 'name', 'email', 'role', 'active', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['uid', 'name', 'email', 'role', 'active', 'workspaceOwnerId', 'createdAt', 'updatedAt']) &&
+      return data.keys().hasAll([
+          'uid', 'name', 'email', 'role', 'active', 'authMethod', 'assignedStoreIds', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'name', 'email', 'role', 'active', 'authMethod', 'assignedStoreIds', 'workspaceOwnerId', 'createdAt', 'updatedAt'
+        ]) &&
         isValidId(data.uid) &&
         isValidString(data.name, 1, 120) &&
         isValidString(data.email, 3, 200) &&
-        data.role in ['admin', 'funcionario'] &&
+        data.role in ['admin_master', 'admin', 'franqueado'] &&
         data.active is bool &&
+        data.authMethod in ['google', 'password'] &&
+        isValidStoreIdList(data.assignedStoreIds) &&
         (!('workspaceOwnerId' in data) || isValidString(data.workspaceOwnerId, 0, 128)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
 
-    function isValidWorkspaceMeta(data) {
+    function isValidStore(data) {
       return data.keys().hasAll([
-          'id', 'seeded', 'ownerId', 'memberIds',
-          'retentionAuditDays', 'retentionAlertsDays', 'retentionBackupsDays',
-          'createdAt', 'updatedAt'
+          'id', 'name', 'code', 'city', 'type', 'active', 'seeded', 'ownerId', 'memberIds', 'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'id', 'seeded', 'ownerId', 'memberIds',
-          'retentionAuditDays', 'retentionAlertsDays', 'retentionBackupsDays',
-          'lastRetentionRunAt', 'createdAt', 'updatedAt'
+          'id', 'name', 'code', 'city', 'type', 'active', 'seeded', 'ownerId', 'memberIds', 'createdAt', 'updatedAt'
         ]) &&
-        isValidString(data.id, 1, 64) &&
+        isValidId(data.id) &&
+        isValidString(data.name, 1, 120) &&
+        isValidString(data.code, 1, 32) &&
+        isValidString(data.city, 0, 100) &&
+        data.type in ['matriz', 'filial', 'franquia'] &&
+        data.active is bool &&
         data.seeded is bool &&
         isValidId(data.ownerId) &&
         isValidMemberList(data.memberIds) &&
-        data.retentionAuditDays is number && data.retentionAuditDays >= 7 && data.retentionAuditDays <= 3650 &&
-        data.retentionAlertsDays is number && data.retentionAlertsDays >= 7 && data.retentionAlertsDays <= 3650 &&
-        data.retentionBackupsDays is number && data.retentionBackupsDays >= 7 && data.retentionBackupsDays <= 3650 &&
-        (!('lastRetentionRunAt' in data) || data.lastRetentionRunAt == null || isValidString(data.lastRetentionRunAt, 0, 64)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
 
     function isValidCategory(data) {
       return data.keys().hasAll([
-          'id', 'name', 'description', 'alertThresholdPct', 'sortOrder',
+          'id', 'storeId', 'name', 'description', 'alertThresholdPct', 'sortOrder',
           'ownerId', 'memberIds', 'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'id', 'name', 'description', 'alertThresholdPct', 'sortOrder',
+          'id', 'storeId', 'name', 'description', 'alertThresholdPct', 'sortOrder',
           'ownerId', 'memberIds', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) &&
+        isValidId(data.storeId) &&
         isValidString(data.name, 1, 100) &&
         isValidString(data.description, 0, 300) &&
         data.alertThresholdPct is number && data.alertThresholdPct > 0 && data.alertThresholdPct <= 500 &&
@@ -147,16 +175,17 @@ service cloud.firestore {
 
     function isValidIngredient(data) {
       return data.keys().hasAll([
-          'id', 'sku', 'name', 'categoryId', 'categoryName', 'categorySortOrder',
+          'id', 'storeId', 'sku', 'name', 'categoryId', 'categoryName', 'categorySortOrder',
           'unit', 'supplier', 'packageSize', 'baseCost', 'alertThresholdPct',
           'prices', 'active', 'sortOrder', 'ownerId', 'memberIds', 'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'id', 'sku', 'name', 'categoryId', 'categoryName', 'categorySortOrder',
+          'id', 'storeId', 'sku', 'name', 'categoryId', 'categoryName', 'categorySortOrder',
           'unit', 'supplier', 'packageSize', 'baseCost', 'alertThresholdPct',
           'prices', 'active', 'sortOrder', 'ownerId', 'memberIds', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) &&
+        isValidId(data.storeId) &&
         isValidString(data.sku, 1, 40) &&
         isValidString(data.name, 1, 140) &&
         isValidId(data.categoryId) &&
@@ -178,16 +207,20 @@ service cloud.firestore {
 
     function isValidRecipe(data) {
       return data.keys().hasAll([
-          'id', 'name', 'category', 'yieldPortions', 'prepMinutes',
+          'id', 'storeId', 'name', 'category', 'yieldPortions', 'prepMinutes',
           'laborOverhead', 'notes', 'items', 'ownerId', 'memberIds', 'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'id', 'name', 'category', 'yieldPortions', 'prepMinutes',
-          'laborOverhead', 'notes', 'items', 'ownerId', 'memberIds', 'createdAt', 'updatedAt'
+          'id', 'storeId', 'name', 'category', 'subcategory', 'sortOrder',
+          'yieldPortions', 'prepMinutes', 'laborOverhead', 'notes', 'items',
+          'ownerId', 'memberIds', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) &&
+        isValidId(data.storeId) &&
         isValidString(data.name, 1, 160) &&
         isValidString(data.category, 1, 80) &&
+        (!('subcategory' in data) || isValidString(data.subcategory, 0, 80)) &&
+        (!('sortOrder' in data) || isNonNegativeNumber(data.sortOrder)) &&
         isPositiveNumber(data.yieldPortions) &&
         isNonNegativeNumber(data.prepMinutes) &&
         isNonNegativeNumber(data.laborOverhead) &&
@@ -202,104 +235,51 @@ service cloud.firestore {
 
     function isValidProduct(data) {
       return data.keys().hasAll([
-          'id', 'sku', 'name', 'recipeId', 'sellingPrice', 'packagingCost',
-          'targetMarginPct', 'monthlyVolume', 'ownerId', 'memberIds', 'createdAt', 'updatedAt'
+          'id', 'storeId', 'sku', 'name', 'recipeId', 'sellingPrice', 'packagingCost',
+          'targetMarginPct', 'monthlyVolume', 'monthlyPrices', 'monthlyManualCosts',
+          'ownerId', 'memberIds', 'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'id', 'sku', 'name', 'recipeId', 'sellingPrice', 'packagingCost',
-          'targetMarginPct', 'monthlyVolume', 'ownerId', 'memberIds', 'createdAt', 'updatedAt'
+          'id', 'storeId', 'sku', 'name', 'category', 'subcategory', 'sortOrder',
+          'recipeId', 'sellingPrice', 'packagingCost', 'targetMarginPct',
+          'monthlyVolume', 'monthlyPrices', 'monthlyManualCosts',
+          'ownerId', 'memberIds', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) &&
+        isValidId(data.storeId) &&
         isValidString(data.sku, 1, 40) &&
         isValidString(data.name, 1, 160) &&
+        (!('category' in data) || isValidString(data.category, 1, 80)) &&
+        (!('subcategory' in data) || isValidString(data.subcategory, 0, 80)) &&
+        (!('sortOrder' in data) || isNonNegativeNumber(data.sortOrder)) &&
         (data.recipeId == null || isValidId(data.recipeId)) &&
-        isPositiveNumber(data.sellingPrice) &&
+        isNonNegativeNumber(data.sellingPrice) &&
         isNonNegativeNumber(data.packagingCost) &&
         data.targetMarginPct is number && data.targetMarginPct > 0 && data.targetMarginPct < 100 &&
         isNonNegativeNumber(data.monthlyVolume) &&
+        data.monthlyPrices is map && data.monthlyPrices.size() <= 36 &&
+        data.monthlyManualCosts is map && data.monthlyManualCosts.size() <= 36 &&
         isValidId(data.ownerId) &&
         isValidMemberList(data.memberIds) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
-    }
-
-    function isValidAlert(data) {
-      return data.keys().hasAll([
-          'id', 'ingredientId', 'ingredientName', 'sku', 'unit', 'categoryName',
-          'yearMonth', 'previousPrice', 'currentPrice', 'variationPct', 'thresholdPct',
-          'severity', 'status', 'notifiedChannels', 'createdByUid',
-          'ownerId', 'memberIds', 'createdAt', 'updatedAt'
-        ]) &&
-        data.keys().hasOnly([
-          'id', 'ingredientId', 'ingredientName', 'sku', 'unit', 'categoryName',
-          'yearMonth', 'previousPrice', 'currentPrice', 'variationPct', 'thresholdPct',
-          'severity', 'status', 'notifiedChannels', 'createdByUid',
-          'ownerId', 'memberIds', 'createdAt', 'updatedAt'
-        ]) &&
-        isValidId(data.id) &&
-        isValidId(data.ingredientId) &&
-        isValidString(data.ingredientName, 1, 140) &&
-        isValidString(data.sku, 1, 40) &&
-        isValidString(data.unit, 0, 20) &&
-        isValidString(data.categoryName, 1, 100) &&
-        isValidString(data.yearMonth, 7, 7) && data.yearMonth.matches('^20[2-9][0-9]-(0[1-9]|1[0-2])$') &&
-        isPositiveNumber(data.previousPrice) &&
-        isPositiveNumber(data.currentPrice) &&
-        data.variationPct is number &&
-        isPositiveNumber(data.thresholdPct) &&
-        data.severity in ['aviso', 'critico'] &&
-        data.status in ['aberto', 'reconhecido', 'resolvido'] &&
-        isValidString(data.notifiedChannels, 0, 120) &&
-        isValidId(data.createdByUid) &&
-        isValidId(data.ownerId) &&
-        isValidMemberList(data.memberIds) &&
-        data.createdAt is timestamp &&
-        data.updatedAt is timestamp;
-    }
-
-    function isValidTransaction(data) {
-      return data.keys().hasAll([
-          'id', 'transactionDate', 'categoryId', 'categoryName', 'ingredientId', 'ingredientName',
-          'userId', 'userName', 'type', 'quantity', 'unitAmount', 'totalAmount', 'notes',
-          'ownerId', 'memberIds', 'createdAt'
-        ]) &&
-        data.keys().hasOnly([
-          'id', 'transactionDate', 'categoryId', 'categoryName', 'ingredientId', 'ingredientName',
-          'userId', 'userName', 'type', 'quantity', 'unitAmount', 'totalAmount', 'notes',
-          'ownerId', 'memberIds', 'createdAt'
-        ]) &&
-        isValidId(data.id) &&
-        isValidString(data.transactionDate, 10, 10) &&
-        data.transactionDate.matches('^20[2-9][0-9]-[0-1][0-9]-[0-3][0-9]$') &&
-        isValidId(data.categoryId) &&
-        isValidString(data.categoryName, 1, 100) &&
-        (data.ingredientId == null || isValidId(data.ingredientId)) &&
-        (data.ingredientName == null || isValidString(data.ingredientName, 0, 140)) &&
-        isValidId(data.userId) &&
-        isValidString(data.userName, 1, 120) &&
-        data.type in ['compra', 'ajuste', 'receita'] &&
-        isPositiveNumber(data.quantity) &&
-        isPositiveNumber(data.unitAmount) &&
-        isPositiveNumber(data.totalAmount) &&
-        isValidString(data.notes, 0, 300) &&
-        isValidId(data.ownerId) &&
-        isValidMemberList(data.memberIds) &&
-        data.createdAt is timestamp;
     }
 
     function isValidAuditLog(data) {
       return data.keys().hasAll([
-          'id', 'tableName', 'recordId', 'action', 'userId', 'userEmail',
-          'summary', 'ownerId', 'memberIds', 'createdAt'
+          'id', 'storeId', 'storeName', 'tableName', 'recordId', 'action',
+          'userId', 'userEmail', 'summary', 'ownerId', 'memberIds', 'createdAt'
         ]) &&
         data.keys().hasOnly([
-          'id', 'tableName', 'recordId', 'action', 'userId', 'userEmail',
-          'summary', 'ownerId', 'memberIds', 'createdAt'
+          'id', 'storeId', 'storeName', 'tableName', 'recordId', 'action',
+          'userId', 'userEmail', 'summary', 'ownerId', 'memberIds', 'createdAt'
         ]) &&
         isValidId(data.id) &&
+        isValidId(data.storeId) &&
+        isValidString(data.storeName, 1, 120) &&
         isValidString(data.tableName, 1, 60) &&
         (data.recordId == null || isValidString(data.recordId, 0, 80)) &&
-        data.action in ['INSERT', 'UPDATE', 'DELETE', 'IMPORT', 'BACKUP', 'RESTORE', 'RETENTION', 'SEED'] &&
+        data.action in ['INSERT', 'UPDATE', 'DELETE', 'IMPORT', 'BACKUP', 'RESTORE', 'REPLICATE', 'SEED', 'STORE', 'USER'] &&
         isValidId(data.userId) &&
         isValidString(data.userEmail, 3, 200) &&
         isValidString(data.summary, 1, 600) &&
@@ -310,16 +290,17 @@ service cloud.firestore {
 
     function isValidBackupRecord(data) {
       return data.keys().hasAll([
-          'id', 'destination', 'filename', 'sizeBytes', 'driveFileId',
+          'id', 'storeId', 'destination', 'filename', 'sizeBytes', 'driveFileId',
           'checksumSha256', 'createdByUid', 'createdByEmail',
           'ownerId', 'memberIds', 'createdAt'
         ]) &&
         data.keys().hasOnly([
-          'id', 'destination', 'filename', 'sizeBytes', 'driveFileId',
+          'id', 'storeId', 'destination', 'filename', 'sizeBytes', 'driveFileId',
           'checksumSha256', 'createdByUid', 'createdByEmail',
           'ownerId', 'memberIds', 'createdAt'
         ]) &&
         isValidId(data.id) &&
+        isValidId(data.storeId) &&
         data.destination in ['google_drive', 'json_snapshot'] &&
         isValidString(data.filename, 1, 160) &&
         isNonNegativeNumber(data.sizeBytes) &&
@@ -332,331 +313,323 @@ service cloud.firestore {
         data.createdAt is timestamp;
     }
 
-    // ==================== COLLECTION MATCH RULES ====================
-
-    // 1. Admins registry (strictly admin-managed)
-    match /admins/{uid} {
-      allow get: if isValidId(uid) && isVerified() && (request.auth.uid == uid || isAdmin());
-      allow list: if isVerified() && (resource.data.uid == request.auth.uid || isBootstrappedAdmin());
-      allow create: if isValidId(uid) && isVerified() && isValidAdminMarker(incoming()) &&
+    // ==================== 1. ROLE REGISTRIES (MASTER-MANAGED) ====================
+    match /masters/{uid} {
+      allow get: if isValidId(uid) && isAuthorizedSession() && (request.auth.uid == uid || isMaster());
+      allow list: if isAuthorizedSession() && (resource.data.uid == request.auth.uid || isBootstrappedMaster());
+      allow create: if isValidId(uid) && isAuthorizedSession() && isValidRoleMarker(incoming()) &&
         incoming().uid == uid &&
         incoming().grantedBy == request.auth.uid &&
         incoming().createdAt == request.time &&
-        isAdmin();
+        isMaster();
       allow update: if false;
-      allow delete: if isValidId(uid) && isAdmin() && uid != request.auth.uid;
+      allow delete: if isValidId(uid) && isMaster() && uid != request.auth.uid;
     }
 
-    // 2. Users collection (PII isolated to owner or admin; zero role self-escalation)
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && isAuthorizedSession() && (request.auth.uid == uid || isAdminOrMaster());
+      allow list: if isAuthorizedSession() && (resource.data.uid == request.auth.uid || isBootstrappedMaster());
+      allow create: if isValidId(uid) && isAuthorizedSession() && isValidRoleMarker(incoming()) &&
+        incoming().uid == uid &&
+        incoming().grantedBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        isMaster();
+      allow update: if false;
+      allow delete: if isValidId(uid) && isMaster() && uid != request.auth.uid;
+    }
+
+    // ==================== 2. USER PROFILES (PII ISOLATED, MASTER-PROVISIONED) ====================
     match /users/{uid} {
-      allow get: if isValidId(uid) && isVerified() && (request.auth.uid == uid || isAdmin());
-      allow list: if isVerified() && (
+      allow get: if isValidId(uid) && isAuthorizedSession() && (request.auth.uid == uid || isMaster());
+      allow list: if isAuthorizedSession() && (
         resource.data.uid == request.auth.uid ||
         resource.data.workspaceOwnerId == request.auth.uid ||
-        isBootstrappedAdmin()
+        isBootstrappedMaster()
       );
-      allow create: if isValidId(uid) && isVerified() && isValidUserProfile(incoming()) &&
+      allow create: if isValidId(uid) && isAuthorizedSession() && isValidUserProfile(incoming()) &&
         incoming().uid == uid &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         (
-          (request.auth.uid == uid && incoming().email == request.auth.token.email && incoming().role == 'funcionario' && incoming().active == true) ||
-          (isBootstrappedAdmin() && request.auth.uid == uid && incoming().email == request.auth.token.email && incoming().role == 'admin') ||
-          isAdmin()
+          (isBootstrappedMaster() && request.auth.uid == uid && incoming().email == request.auth.token.email && incoming().role == 'admin_master') ||
+          isMaster()
         );
-      allow update: if isValidId(uid) && isVerified() && isValidUserProfile(incoming()) &&
+      allow update: if isValidId(uid) && isAuthorizedSession() && isValidUserProfile(incoming()) &&
         incoming().uid == existing().uid &&
         incoming().email == existing().email &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
-          // Tier 1: Admin updating role, status, or workspace link
-          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'active', 'name', 'workspaceOwnerId', 'updatedAt'])) ||
-          // Tier 2: Owner updating display name only (cannot alter role or active)
+          (isMaster() && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'role', 'active', 'authMethod', 'assignedStoreIds', 'workspaceOwnerId', 'updatedAt'])) ||
           (isOwner(uid) && incoming().role == existing().role && incoming().active == existing().active &&
+            incoming().assignedStoreIds == existing().assignedStoreIds &&
             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']))
         );
-      allow delete: if isValidId(uid) && isAdmin() && uid != request.auth.uid;
+      allow delete: if isValidId(uid) && isMaster() && uid != request.auth.uid;
     }
 
-    // 3. Master Workspace Metadata (Master Gate for team membership & retention)
-    match /workspaceMeta/{metaId} {
-      allow get: if isValidId(metaId) && isVerified() && (
+    // ==================== 3. STORES & ISOLATED SUBCOLLECTIONS ====================
+    match /stores/{storeId} {
+      allow get: if isValidId(storeId) && isAuthorizedSession() && (
         existing().ownerId == request.auth.uid ||
         request.auth.uid in existing().memberIds ||
-        isAdmin()
+        isAdminOrMaster()
       );
-      allow list: if isVerified() && (
+      allow list: if isAuthorizedSession() && (
         resource.data.ownerId == request.auth.uid ||
         request.auth.uid in resource.data.memberIds
       );
-      allow create: if isValidId(metaId) && isVerified() && isValidWorkspaceMeta(incoming()) &&
-        incoming().id == metaId &&
+      allow create: if isValidId(storeId) && isAuthorizedSession() && isValidStore(incoming()) &&
+        incoming().id == storeId &&
         incoming().ownerId == request.auth.uid &&
         request.auth.uid in incoming().memberIds &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
-        isAdmin();
-      allow update: if isValidId(metaId) && isVerified() && isValidWorkspaceMeta(incoming()) &&
+        isMaster();
+      allow update: if isValidId(storeId) && isAuthorizedSession() && isValidStore(incoming()) &&
         incoming().id == existing().id &&
         incoming().ownerId == existing().ownerId &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        isAdmin() &&
-        (
-          incoming().diff(existing()).affectedKeys().hasOnly(['memberIds', 'updatedAt']) ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['retentionAuditDays', 'retentionAlertsDays', 'retentionBackupsDays', 'lastRetentionRunAt', 'updatedAt']) ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['seeded', 'updatedAt'])
+        isMaster() &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'code', 'city', 'type', 'active', 'seeded', 'memberIds', 'updatedAt']);
+      allow delete: if isValidId(storeId) && isMaster();
+
+      // 3a. Store Categories
+      match /categories/{categoryId} {
+        allow get: if isValidId(storeId) && isValidId(categoryId) && isAuthorizedSession() && (
+          existing().ownerId == request.auth.uid ||
+          request.auth.uid in existing().memberIds ||
+          isAdminOrMaster()
         );
-      allow delete: if false;
-    }
-
-    // 4. Categories (10 official categories)
-    match /categories/{categoryId} {
-      allow get: if isValidId(categoryId) && isVerified() && (
-        existing().ownerId == request.auth.uid ||
-        request.auth.uid in existing().memberIds ||
-        isAdmin()
-      );
-      allow list: if isVerified() && (
-        resource.data.ownerId == request.auth.uid ||
-        request.auth.uid in resource.data.memberIds
-      );
-      allow create: if isValidId(categoryId) && isVerified() && isValidCategory(incoming()) &&
-        incoming().id == categoryId &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time &&
-        isValidWorkspaceOwnerId(incoming().ownerId) &&
-        request.auth.uid in incoming().memberIds &&
-        isWorkspaceMember();
-      allow update: if isValidId(categoryId) && isVerified() && isValidCategory(incoming()) &&
-        incoming().id == existing().id &&
-        incoming().ownerId == existing().ownerId &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        isAdmin() &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'name', 'description', 'sortOrder', 'alertThresholdPct', 'memberIds', 'updatedAt'
-        ]);
-      allow delete: if isValidId(categoryId) && isAdmin();
-    }
-
-    // 5. Official Ingredients (114 official items + 12-month price history map)
-    match /ingredients/{ingredientId} {
-      allow get: if isValidId(ingredientId) && isVerified() && (
-        existing().ownerId == request.auth.uid ||
-        request.auth.uid in existing().memberIds ||
-        isAdmin()
-      );
-      allow list: if isVerified() && (
-        resource.data.ownerId == request.auth.uid ||
-        request.auth.uid in resource.data.memberIds
-      );
-      allow create: if isValidId(ingredientId) && isVerified() && isValidIngredient(incoming()) &&
-        incoming().id == ingredientId &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time &&
-        isValidWorkspaceOwnerId(incoming().ownerId) &&
-        request.auth.uid in incoming().memberIds &&
-        isWorkspaceMember();
-      allow update: if isValidId(ingredientId) && isVerified() && isValidIngredient(incoming()) &&
-        incoming().id == existing().id &&
-        incoming().ownerId == existing().ownerId &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        (
-          // Tier 1: Admin full update or memberIds sync
-          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
-            'name', 'sku', 'categoryId', 'categoryName', 'categorySortOrder', 'unit',
-            'supplier', 'packageSize', 'baseCost', 'alertThresholdPct', 'prices',
-            'active', 'sortOrder', 'memberIds', 'updatedAt'
-          ])) ||
-          // Tier 2: Workspace member updating monthly quotations and initializing baseCost
-          (isWorkspaceMember() && request.auth.uid in existing().memberIds &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['prices', 'baseCost', 'updatedAt']))
+        allow list: if isValidId(storeId) && isAuthorizedSession() && (
+          resource.data.ownerId == request.auth.uid ||
+          request.auth.uid in resource.data.memberIds
         );
-      allow delete: if isValidId(ingredientId) && isAdmin();
-    }
+        allow create: if isValidId(storeId) && isValidId(categoryId) && isAuthorizedSession() && isValidCategory(incoming()) &&
+          incoming().id == categoryId &&
+          incoming().storeId == storeId &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isValidStoreOwnerId(storeId, incoming().ownerId) &&
+          request.auth.uid in incoming().memberIds &&
+          isStoreMember(storeId);
+        allow update: if isValidId(storeId) && isValidId(categoryId) && isAuthorizedSession() && isValidCategory(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().storeId == existing().storeId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            (isMaster() && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'sortOrder', 'alertThresholdPct', 'memberIds', 'updatedAt'])) ||
+            (isStoreMember(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'sortOrder', 'alertThresholdPct', 'updatedAt']))
+          );
+        allow delete: if isValidId(storeId) && isValidId(categoryId) && isStoreMember(storeId);
+      }
 
-    // 6. Recipes (Technical Sheets)
-    match /recipes/{recipeId} {
-      allow get: if isValidId(recipeId) && isVerified() && (
-        existing().ownerId == request.auth.uid ||
-        request.auth.uid in existing().memberIds ||
-        isAdmin()
-      );
-      allow list: if isVerified() && (
-        resource.data.ownerId == request.auth.uid ||
-        request.auth.uid in resource.data.memberIds
-      );
-      allow create: if isValidId(recipeId) && isVerified() && isValidRecipe(incoming()) &&
-        incoming().id == recipeId &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time &&
-        isValidWorkspaceOwnerId(incoming().ownerId) &&
-        request.auth.uid in incoming().memberIds &&
-        isAdmin();
-      allow update: if isValidId(recipeId) && isVerified() && isValidRecipe(incoming()) &&
-        incoming().id == existing().id &&
-        incoming().ownerId == existing().ownerId &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        isAdmin() &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'name', 'category', 'yieldPortions', 'prepMinutes', 'laborOverhead', 'notes', 'items', 'memberIds', 'updatedAt'
-        ]);
-      allow delete: if isValidId(recipeId) && isAdmin();
-    }
-
-    // 7. Products (Menu CMV & Margin)
-    match /products/{productId} {
-      allow get: if isValidId(productId) && isVerified() && (
-        existing().ownerId == request.auth.uid ||
-        request.auth.uid in existing().memberIds ||
-        isAdmin()
-      );
-      allow list: if isVerified() && (
-        resource.data.ownerId == request.auth.uid ||
-        request.auth.uid in resource.data.memberIds
-      );
-      allow create: if isValidId(productId) && isVerified() && isValidProduct(incoming()) &&
-        incoming().id == productId &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time &&
-        isValidWorkspaceOwnerId(incoming().ownerId) &&
-        request.auth.uid in incoming().memberIds &&
-        isWorkspaceMember();
-      allow update: if isValidId(productId) && isVerified() && isValidProduct(incoming()) &&
-        incoming().id == existing().id &&
-        incoming().ownerId == existing().ownerId &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        (
-          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
-            'name', 'sku', 'recipeId', 'sellingPrice', 'packagingCost',
-            'targetMarginPct', 'monthlyVolume', 'memberIds', 'updatedAt'
-          ])) ||
-          (isWorkspaceMember() && request.auth.uid in existing().memberIds &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['sellingPrice', 'updatedAt']))
+      // 3b. Store Ingredients
+      match /ingredients/{ingredientId} {
+        allow get: if isValidId(storeId) && isValidId(ingredientId) && isAuthorizedSession() && (
+          existing().ownerId == request.auth.uid ||
+          request.auth.uid in existing().memberIds ||
+          isAdminOrMaster()
         );
-      allow delete: if isValidId(productId) && isAdmin();
-    }
-
-    // 8. Margin Price Alerts (Terminal State Locking on 'resolvido')
-    match /alerts/{alertId} {
-      allow get: if isValidId(alertId) && isVerified() && (
-        existing().ownerId == request.auth.uid ||
-        request.auth.uid in existing().memberIds ||
-        isAdmin()
-      );
-      allow list: if isVerified() && (
-        resource.data.ownerId == request.auth.uid ||
-        request.auth.uid in resource.data.memberIds
-      );
-      allow create: if isValidId(alertId) && isVerified() && isValidAlert(incoming()) &&
-        incoming().id == alertId &&
-        incoming().createdByUid == request.auth.uid &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time &&
-        isValidWorkspaceOwnerId(incoming().ownerId) &&
-        request.auth.uid in incoming().memberIds &&
-        isWorkspaceMember();
-      allow update: if isValidId(alertId) && isVerified() && isValidAlert(incoming()) &&
-        incoming().id == existing().id &&
-        incoming().ownerId == existing().ownerId &&
-        incoming().createdByUid == existing().createdByUid &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        (
-          // Tier 1: Admin override or member sync
-          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notifiedChannels', 'memberIds', 'updatedAt'])) ||
-          // Tier 2: Member progressing non-terminal alert to reconhecido/resolvido
-          (isWorkspaceMember() && request.auth.uid in existing().memberIds &&
-            existing().status != 'resolvido' &&
-            incoming().status in ['reconhecido', 'resolvido'] &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+        allow list: if isValidId(storeId) && isAuthorizedSession() && (
+          resource.data.ownerId == request.auth.uid ||
+          request.auth.uid in resource.data.memberIds
         );
-      allow delete: if isValidId(alertId) && isAdmin();
+        allow create: if isValidId(storeId) && isValidId(ingredientId) && isAuthorizedSession() && isValidIngredient(incoming()) &&
+          incoming().id == ingredientId &&
+          incoming().storeId == storeId &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isValidStoreOwnerId(storeId, incoming().ownerId) &&
+          request.auth.uid in incoming().memberIds &&
+          isStoreMember(storeId);
+        allow update: if isValidId(storeId) && isValidId(ingredientId) && isAuthorizedSession() && isValidIngredient(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().storeId == existing().storeId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            (isMaster() && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'sku', 'categoryId', 'categoryName', 'categorySortOrder', 'unit',
+              'supplier', 'packageSize', 'baseCost', 'alertThresholdPct', 'prices',
+              'active', 'sortOrder', 'memberIds', 'updatedAt'
+            ])) ||
+            (isStoreMember(storeId) && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'sku', 'categoryId', 'categoryName', 'categorySortOrder', 'unit',
+              'supplier', 'packageSize', 'baseCost', 'alertThresholdPct', 'prices',
+              'active', 'sortOrder', 'updatedAt'
+            ]))
+          );
+        allow delete: if isValidId(storeId) && isValidId(ingredientId) && isStoreMember(storeId);
+      }
+
+      // 3c. Store Recipes
+      match /recipes/{recipeId} {
+        allow get: if isValidId(storeId) && isValidId(recipeId) && isAuthorizedSession() && (
+          existing().ownerId == request.auth.uid ||
+          request.auth.uid in existing().memberIds ||
+          isAdminOrMaster()
+        );
+        allow list: if isValidId(storeId) && isAuthorizedSession() && (
+          resource.data.ownerId == request.auth.uid ||
+          request.auth.uid in resource.data.memberIds
+        );
+        allow create: if isValidId(storeId) && isValidId(recipeId) && isAuthorizedSession() && isValidRecipe(incoming()) &&
+          incoming().id == recipeId &&
+          incoming().storeId == storeId &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isValidStoreOwnerId(storeId, incoming().ownerId) &&
+          request.auth.uid in incoming().memberIds &&
+          isStoreMember(storeId);
+        allow update: if isValidId(storeId) && isValidId(recipeId) && isAuthorizedSession() && isValidRecipe(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().storeId == existing().storeId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            (isMaster() && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'category', 'subcategory', 'sortOrder', 'yieldPortions', 'prepMinutes',
+              'laborOverhead', 'notes', 'items', 'memberIds', 'updatedAt'
+            ])) ||
+            (isStoreMember(storeId) && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'category', 'subcategory', 'sortOrder', 'yieldPortions', 'prepMinutes',
+              'laborOverhead', 'notes', 'items', 'updatedAt'
+            ]))
+          );
+        allow delete: if isValidId(storeId) && isValidId(recipeId) && isStoreMember(storeId);
+      }
+
+      // 3d. Store Products (Month-by-Month Cost & Selling Price CMV Projections)
+      match /products/{productId} {
+        allow get: if isValidId(storeId) && isValidId(productId) && isAuthorizedSession() && (
+          existing().ownerId == request.auth.uid ||
+          request.auth.uid in existing().memberIds ||
+          isAdminOrMaster()
+        );
+        allow list: if isValidId(storeId) && isAuthorizedSession() && (
+          resource.data.ownerId == request.auth.uid ||
+          request.auth.uid in resource.data.memberIds
+        );
+        allow create: if isValidId(storeId) && isValidId(productId) && isAuthorizedSession() && isValidProduct(incoming()) &&
+          incoming().id == productId &&
+          incoming().storeId == storeId &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isValidStoreOwnerId(storeId, incoming().ownerId) &&
+          request.auth.uid in incoming().memberIds &&
+          isStoreMember(storeId);
+        allow update: if isValidId(storeId) && isValidId(productId) && isAuthorizedSession() && isValidProduct(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().storeId == existing().storeId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            (isMaster() && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'sku', 'category', 'subcategory', 'sortOrder', 'recipeId',
+              'sellingPrice', 'packagingCost', 'targetMarginPct',
+              'monthlyVolume', 'monthlyPrices', 'monthlyManualCosts', 'memberIds', 'updatedAt'
+            ])) ||
+            (isStoreMember(storeId) && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'sku', 'category', 'subcategory', 'sortOrder', 'recipeId',
+              'sellingPrice', 'packagingCost', 'targetMarginPct',
+              'monthlyVolume', 'monthlyPrices', 'monthlyManualCosts', 'updatedAt'
+            ]))
+          );
+        allow delete: if isValidId(storeId) && isValidId(productId) && isStoreMember(storeId);
+      }
+
+      // 3e. Store Immutable Activity Logs
+      match /auditLogs/{logId} {
+        allow get: if isValidId(storeId) && isValidId(logId) && isAuthorizedSession() && (
+          existing().ownerId == request.auth.uid ||
+          request.auth.uid in existing().memberIds ||
+          isAdminOrMaster()
+        );
+        allow list: if isValidId(storeId) && isAuthorizedSession() && (
+          resource.data.ownerId == request.auth.uid ||
+          request.auth.uid in resource.data.memberIds
+        );
+        allow create: if isValidId(storeId) && isValidId(logId) && isAuthorizedSession() && isValidAuditLog(incoming()) &&
+          incoming().id == logId &&
+          incoming().storeId == storeId &&
+          incoming().userId == request.auth.uid &&
+          incoming().userEmail == request.auth.token.email &&
+          incoming().createdAt == request.time &&
+          isValidStoreOwnerId(storeId, incoming().ownerId) &&
+          request.auth.uid in incoming().memberIds &&
+          isStoreMember(storeId);
+        allow update: if false;
+        allow delete: if isValidId(storeId) && isValidId(logId) && isMaster();
+      }
+
+      // 3f. Store Backup History
+      match /backupHistory/{backupId} {
+        allow get: if isValidId(storeId) && isValidId(backupId) && isAuthorizedSession() && (
+          existing().ownerId == request.auth.uid ||
+          request.auth.uid in existing().memberIds ||
+          isAdminOrMaster()
+        );
+        allow list: if isValidId(storeId) && isAuthorizedSession() && (
+          resource.data.ownerId == request.auth.uid ||
+          request.auth.uid in resource.data.memberIds
+        );
+        allow create: if isValidId(storeId) && isValidId(backupId) && isAuthorizedSession() && isValidBackupRecord(incoming()) &&
+          incoming().id == backupId &&
+          incoming().storeId == storeId &&
+          incoming().createdByUid == request.auth.uid &&
+          incoming().createdByEmail == request.auth.token.email &&
+          incoming().createdAt == request.time &&
+          isValidStoreOwnerId(storeId, incoming().ownerId) &&
+          request.auth.uid in incoming().memberIds &&
+          isStoreMember(storeId);
+        allow update: if isValidId(storeId) && isValidId(backupId) && isAuthorizedSession() && isValidBackupRecord(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().storeId == existing().storeId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdByUid == existing().createdByUid &&
+          incoming().createdAt == existing().createdAt &&
+          isMaster() &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['memberIds']);
+        allow delete: if isValidId(storeId) && isValidId(backupId) && isMaster();
+      }
     }
 
-    // 9. Financial Transactions (Positive monetary check & immutable after creation)
-    match /transactions/{transactionId} {
-      allow get: if isValidId(transactionId) && isVerified() && (
-        existing().ownerId == request.auth.uid ||
-        request.auth.uid in existing().memberIds ||
-        isAdmin()
-      );
-      allow list: if isVerified() && (
-        resource.data.ownerId == request.auth.uid ||
-        request.auth.uid in resource.data.memberIds
-      );
-      allow create: if isValidId(transactionId) && isVerified() && isValidTransaction(incoming()) &&
-        incoming().id == transactionId &&
-        incoming().userId == request.auth.uid &&
-        incoming().createdAt == request.time &&
-        isValidWorkspaceOwnerId(incoming().ownerId) &&
-        request.auth.uid in incoming().memberIds &&
-        isWorkspaceMember();
-      allow update: if isValidId(transactionId) && isVerified() && isValidTransaction(incoming()) &&
-        incoming().id == existing().id &&
-        incoming().ownerId == existing().ownerId &&
-        incoming().userId == existing().userId &&
-        incoming().createdAt == existing().createdAt &&
-        isAdmin() &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['memberIds']);
-      allow delete: if isValidId(transactionId) && isAdmin();
+    // ==================== 4. LEGACY TOP-LEVEL COLLECTIONS (MASTER MIGRATION READ-ONLY) ====================
+    match /workspaceMeta/{docId} {
+      allow get: if isValidId(docId) && isBootstrappedMaster();
+      allow list: if isBootstrappedMaster() && resource.data.ownerId == request.auth.uid;
+      allow write: if false;
     }
 
-    // 10. Immutable Audit Logs
-    match /auditLogs/{logId} {
-      allow get: if isValidId(logId) && isVerified() && (
-        existing().ownerId == request.auth.uid ||
-        request.auth.uid in existing().memberIds ||
-        isAdmin()
-      );
-      allow list: if isVerified() && (
-        resource.data.ownerId == request.auth.uid ||
-        request.auth.uid in resource.data.memberIds
-      );
-      allow create: if isValidId(logId) && isVerified() && isValidAuditLog(incoming()) &&
-        incoming().id == logId &&
-        incoming().userId == request.auth.uid &&
-        incoming().userEmail == request.auth.token.email &&
-        incoming().createdAt == request.time &&
-        isValidWorkspaceOwnerId(incoming().ownerId) &&
-        request.auth.uid in incoming().memberIds &&
-        isWorkspaceMember();
-      allow update: if false;
-      allow delete: if isValidId(logId) && isAdmin();
+    match /categories/{docId} {
+      allow get: if isValidId(docId) && isBootstrappedMaster();
+      allow list: if isBootstrappedMaster() && resource.data.ownerId == request.auth.uid;
+      allow write: if false;
     }
 
-    // 11. Cloud & Local Backup History
-    match /backupHistory/{backupId} {
-      allow get: if isValidId(backupId) && isVerified() && (
-        existing().ownerId == request.auth.uid ||
-        request.auth.uid in existing().memberIds ||
-        isAdmin()
-      );
-      allow list: if isVerified() && (
-        resource.data.ownerId == request.auth.uid ||
-        request.auth.uid in resource.data.memberIds
-      );
-      allow create: if isValidId(backupId) && isVerified() && isValidBackupRecord(incoming()) &&
-        incoming().id == backupId &&
-        incoming().createdByUid == request.auth.uid &&
-        incoming().createdByEmail == request.auth.token.email &&
-        incoming().createdAt == request.time &&
-        isValidWorkspaceOwnerId(incoming().ownerId) &&
-        request.auth.uid in incoming().memberIds &&
-        isWorkspaceMember();
-      allow update: if isValidId(backupId) && isVerified() && isValidBackupRecord(incoming()) &&
-        incoming().id == existing().id &&
-        incoming().ownerId == existing().ownerId &&
-        incoming().createdByUid == existing().createdByUid &&
-        incoming().createdAt == existing().createdAt &&
-        isAdmin() &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['memberIds']);
-      allow delete: if isValidId(backupId) && isAdmin();
+    match /ingredients/{docId} {
+      allow get: if isValidId(docId) && isBootstrappedMaster();
+      allow list: if isBootstrappedMaster() && resource.data.ownerId == request.auth.uid;
+      allow write: if false;
+    }
+
+    match /recipes/{docId} {
+      allow get: if isValidId(docId) && isBootstrappedMaster();
+      allow list: if isBootstrappedMaster() && resource.data.ownerId == request.auth.uid;
+      allow write: if false;
+    }
+
+    match /products/{docId} {
+      allow get: if isValidId(docId) && isBootstrappedMaster();
+      allow list: if isBootstrappedMaster() && resource.data.ownerId == request.auth.uid;
+      allow write: if false;
     }
   }
 }

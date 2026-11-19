@@ -15,9 +15,19 @@ export const BOOTSTRAPPED_ADMIN_EMAIL = 'tiago.rodrigues2933@gmail.com';
 export const FIREBASE_CONFIG = firebaseConfig;
 
 export const app: FirebaseApp =
-  getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
+  getApps().find((a) => a.name === '[DEFAULT]') ?? initializeApp(firebaseConfig);
 
 export const auth: Auth = getAuth(app);
+
+/**
+ * Secondary Firebase App strictly for Master account creation via Email/Password
+ * so creating a new user does NOT sign out the currently logged-in Master.
+ */
+export function getProvisioningAuth(): Auth {
+  const existing = getApps().find((a) => a.name === 'user-provisioning');
+  const secApp = existing ?? initializeApp(firebaseConfig, 'user-provisioning');
+  return getAuth(secApp);
+}
 
 let firestoreInstance: Firestore;
 try {

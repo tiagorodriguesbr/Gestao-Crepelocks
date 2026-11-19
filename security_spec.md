@@ -1,25 +1,23 @@
-# CustoBase — Firestore Security Specification (Phase 0 TDD)
+# CustoBase Multi-Store Security Specification (Phase 0 TDD)
 
 ## 1. Data Invariants
-1. **Master Workspace Gate**: Every operational document (`categories`, `ingredients`, `recipes`, `products`, `alerts`, `transactions`, `auditLogs`, `backupHistory`) carries `ownerId` and a bounded `memberIds` array (`1 <= size <= 25`). Membership revocation on `workspaceMeta/default` synchronously blocks writes across all operational collections.
-2. **Verified Identity Only**: Every read and write requires `request.auth != null && request.auth.token.email_verified == true`.
-3. **Zero Privilege Escalation**: Non-admin users cannot create `admins/{uid}` documents, cannot self-assign `role: "admin"` in `users/{uid}`, and cannot alter `role` or `active` on update.
-4. **PII Isolation**: User profiles (`users/{uid}`) containing emails are readable strictly by the profile owner (`request.auth.uid == uid`) or administrators — never via blanket signed-in reads.
-5. **Positive Monetary & Numeric Integrity**: Ingredient prices, `baseCost` (when non-null), transaction `quantity`, `unitAmount`, `totalAmount`, and product `sellingPrice` must be strictly positive numbers; `alertThresholdPct` must be `> 0 && <= 500`.
-6. **Temporal Integrity**: `createdAt` must equal `request.time` on create and remain immutable on update; `updatedAt` must equal `request.time` on create/update.
-7. **Terminal State Locking**: Once a `PriceAlert` reaches `status == "resolvido"`, non-admin users cannot re-open or modify it.
-8. **Immutable Audit Trail**: `auditLogs` cannot be modified after creation (`allow update: if false`), and only admins can purge expired logs during retention cleanup.
+1. **3-Tier Role Isolation**: Only `admin_master` (`tiago.rodrigues2933@gmail.com` verified Google email or doc in `/masters/{uid}`) may create/edit/delete stores, replicate across stores, create user accounts, change roles, or delete logs. `admin` (`/admins/{uid}`) operates across all stores where listed in `memberIds` without managing stores or user accounts. `franqueado` accesses strictly their assigned store(s).
+2. **Master Gate Store Isolation**: Every subcollection record under `/stores/{storeId}/...` validates `incoming().storeId == storeId`, verifies the parent `/stores/{storeId}` exists, and enforces that `request.auth.uid` is either `isAdminOrMaster()` or a current member in `get(/stores/{storeId}).data.memberIds`.
+3. **Zero Spoofing of Bootstrapped Master**: `isBootstrappedMaster()` strictly requires `request.auth.token.email_verified == true && request.auth.token.email == 'tiago.rodrigues2933@gmail.com'`.
+4. **No Self-Registration Privilege Escalation**: Regular password accounts cannot create their own `/users/{uid}` document or promote their role; only `isMaster()` provisions new users (except bootstrapped verified Master self-init).
+5. **Immutable Activity Logs**: `/stores/{storeId}/auditLogs/{logId}` has `allow update: if false;` and strictly validates `incoming().userId == request.auth.uid` and `incoming().userEmail == request.auth.token.email`.
+6. **Temporal & Structural Integrity**: All `createdAt`/`updatedAt` timestamps must equal `request.time`. All maps (`prices`, `monthlyPrices`, `monthlyManualCosts`) are strictly bounded (`<= 36` entries), and all arrays (`memberIds <= 50`, `assignedStoreIds <= 30`, `items <= 30`) are strictly bounded.
 
 ## 2. The "Dirty Dozen" Adversarial Payloads (Must Return PERMISSION_DENIED)
-1. **Unverified Admin Email Spoof**: Request with `email: "tiago.rodrigues2933@gmail.com"` and `email_verified: false` reading `users/otherUid`.
-2. **Self-Assigned Admin Registration**: Non-admin creating `users/{ownUid}` with `role: "admin"`.
-3. **Role Escalation Update**: Employee updating `users/{ownUid}` with `{ role: "admin", updatedAt: serverTimestamp() }`.
-4. **Shadow Field Injection on Ingredient**: Member updating `ingredients/ing-001` with `{ prices: {...}, isVerified: true, updatedAt: serverTimestamp() }`.
-5. **Path ID Poisoning**: Creating `ingredients/` with a 150-character invalid ID containing spaces/slashes.
-6. **Negative Monetary Value**: Creating `transactions/tx-bad` with `unitAmount: -15.0` or `quantity: 0`.
-7. **Client Forged Timestamp**: Creating `auditLogs/log-1` with client timestamp instead of `serverTimestamp()` (`request.time`).
-8. **Author UID Spoofing**: Creating `transactions/tx-spoof` with `userId: "victim-uid"` != `request.auth.uid`.
-9. **Terminal Alert Tampering**: Employee updating `alerts/al-1` whose existing status is `"resolvido"` back to `"aberto"`.
-10. **Audit Log Tampering**: Updating `auditLogs/log-1` with `{ summary: "erased" }`.
-11. **PII Cross-User Read**: Employee reading `users/{anotherUid}` directly via `get`.
-12. **Unbounded Array / DoW Attack**: Creating `categories/cat-dos` with 30 entries in `memberIds` or a 5,000-character `name`.
+1. **Email Spoofing Attack**: Unverified password account with `email == 'tiago.rodrigues2933@gmail.com'` and `email_verified == false` attempts to read `/masters/{uid}` or create `/stores/hacked`.
+2. **Franchisee Cross-Store Read**: `franqueado` assigned only to `store_a` attempts `get` or `list` on `/stores/store_b/ingredients`.
+3. **Admin Store Creation Violation**: `admin` (non-master) attempts to create `/stores/store_new` or update `/users/{otherUid}`.
+4. **Role Self-Escalation**: `franqueado` attempts to update `/users/{selfUid}` setting `role: 'admin_master'`.
+5. **Shadow Field Injection**: Member updates `/stores/matriz/products/prd_01` adding ghost field `isVerified: true`.
+6. **Document ID Poisoning**: Master attempts to create `/stores/matriz/ingredients/../../evil$id` or 200-character ID.
+7. **Timestamp Forgery**: Member attempts to create ingredient with client-supplied `createdAt` instead of `request.time`.
+8. **Audit Log Tampering**: Any user (even Master) attempts `update` on `/stores/matriz/auditLogs/log_1`.
+9. **Audit Log Identity Spoofing**: Member attempts to create `auditLogs` entry with `userEmail: 'tiago.rodrigues2933@gmail.com'` while signed in as another user.
+10. **Negative Monetary Value**: Member updates `products/prd_01` with `sellingPrice: -10` or `packagingCost: -1`.
+11. **PII Leak on Users**: `franqueado` attempts `get` on `/users/{otherUid}` or blanket `list` on `/users`.
+12. **Orphan Subcollection Write**: Member attempts to create `/stores/nonexistent_store/ingredients/ing_1` where parent `/stores/nonexistent_store` does not exist.

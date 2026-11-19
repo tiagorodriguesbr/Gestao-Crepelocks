@@ -5,7 +5,6 @@ import type {
   DashboardPayload,
   IngredientMatrixRow,
   ProductDetail,
-  PriceAlertRow,
   RecipeDetail,
 } from '../types';
 import { formatCurrencyBRL, formatMonthShort, formatPercentSigned } from './api';
@@ -13,21 +12,26 @@ import { FIREBASE_CONFIG } from './firebase';
 
 export function exportComparativePdf(params: {
   title?: string;
+  storeName?: string;
   months: string[];
   rows: IngredientMatrixRow[];
   dashboard?: DashboardPayload | null;
   products?: ProductDetail[];
-  alerts?: PriceAlertRow[];
 }): void {
   const doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4' });
   const nowStr = new Date().toLocaleString('pt-BR');
+  const storeTag = params.storeName ? ` · ${params.storeName}` : '';
 
   doc.setFillColor(4, 120, 87);
   doc.rect(0, 0, doc.internal.pageSize.getWidth(), 56, 'F');
   doc.setTextColor(255, 255, 255);
-  doc.setFontSize(16);
+  doc.setFontSize(15);
   doc.setFont('helvetica', 'bold');
-  doc.text(params.title || 'CustoBase — Relatório Financeiro e Inflação de Ingredientes (12 Meses)', 36, 30);
+  doc.text(
+    params.title || `CustoBase — Relatório Financeiro de Insumos e CMV${storeTag}`,
+    36,
+    30,
+  );
   doc.setFontSize(9);
   doc.setFont('helvetica', 'normal');
   doc.text(`Gerado em ${nowStr} · Cloud Firestore (${FIREBASE_CONFIG.projectId})`, 36, 45);
@@ -39,18 +43,25 @@ export function exportComparativePdf(params: {
     const k = params.dashboard.kpis;
     doc.setFontSize(10);
     doc.setFont('helvetica', 'bold');
-    doc.text('Resumo Executivo Mensal e 12 Meses', 36, y);
+    doc.text('Resumo Executivo — Custos, CMV e Margem', 36, y);
     y += 10;
     autoTable(doc, {
       startY: y,
-      head: [['Inflação Mensal (MoM)', 'Inflação Acumulada (12M)', 'Ingredientes Ativos', 'Alertas Abertos', 'CMV Médio', 'Produtos Abaixo da Meta']],
+      head: [[
+        'Inflação Mês (MoM)',
+        'Inflação 12M',
+        'Insumos Ativos',
+        'Acima do Limite',
+        'CMV Médio',
+        'Margem Média',
+      ]],
       body: [[
         formatPercentSigned(k.momInflationPct),
         formatPercentSigned(k.trailing12mInflationPct),
         String(k.trackedIngredients),
-        String(k.openAlerts),
+        String(k.outlierIngredientsCount),
         `${k.avgCmvPct.toFixed(1)}%`,
-        String(k.productsBelowMargin),
+        `${k.avgMarginPct.toFixed(1)}%`,
       ]],
       styles: { fontSize: 9, halign: 'center' },
       headStyles: { fillColor: [15, 23, 42], textColor: 255 },
@@ -62,7 +73,7 @@ export function exportComparativePdf(params: {
   const recentMonths = params.months.slice(-6);
   doc.setFontSize(10);
   doc.setFont('helvetica', 'bold');
-  doc.text('Matriz Comparativa de Custos Oficiais (R$ por unidade)', 36, y);
+  doc.text('Planilha Comparativa de Custos (R$ por unidade)', 36, y);
 
   autoTable(doc, {
     startY: y + 8,
@@ -102,45 +113,58 @@ export function exportComparativePdf(params: {
     doc.addPage('a4', 'landscape');
     doc.setFontSize(11);
     doc.setFont('helvetica', 'bold');
-    doc.text('Impacto no CMV e Margem de Produtos', 36, 40);
+    doc.text(`Receitas, CMV e Margem Bruta${storeTag}`, 36, 40);
     autoTable(doc, {
       startY: 50,
-      head: [['SKU', 'Produto', 'Custo Receita', 'Embalagem', 'CMV Total', 'Preço Venda', 'Margem Atual', 'Meta', 'Preço Sugerido']],
+      head: [[
+        'SKU',
+        'Categoria',
+        'Produto',
+        'Custo Atual',
+        'Preço Venda',
+        'CMV (%)',
+        'Margem (R$)',
+        'Margem (%)',
+        'Meta (%)',
+        'Preço Sugerido',
+      ]],
       body: params.products.map((p) => [
         p.sku,
+        p.category,
         p.name,
-        formatCurrencyBRL(p.recipeCost),
-        formatCurrencyBRL(p.packaging_cost),
-        formatCurrencyBRL(p.totalCmv),
-        formatCurrencyBRL(p.selling_price),
-        `${p.grossMarginPct.toFixed(1)}%`,
+        p.hasCost ? formatCurrencyBRL(p.totalCmv) : '—',
+        p.hasPrice ? formatCurrencyBRL(p.selling_price) : '—',
+        p.hasPrice && p.hasCost ? `${p.cmvPct.toFixed(1)}%` : '—',
+        p.hasPrice && p.hasCost ? formatCurrencyBRL(p.grossMarginValue) : '—',
+        p.hasPrice && p.hasCost ? `${p.grossMarginPct.toFixed(1)}%` : '—',
         `${p.target_margin_pct.toFixed(1)}%`,
-        formatCurrencyBRL(p.suggestedPrice),
+        p.suggestedPrice > 0 ? formatCurrencyBRL(p.suggestedPrice) : '—',
       ]),
-      styles: { fontSize: 8.5 },
+      styles: { fontSize: 7.5 },
       headStyles: { fillColor: [15, 23, 42], textColor: 255 },
-      margin: { left: 36, right: 36 },
+      margin: { left: 32, right: 32 },
     });
   }
 
-  doc.save(`CustoBase_Relatorio_Inflacao_${new Date().toISOString().slice(0, 10)}.pdf`);
+  const safeSlug = (params.storeName || 'Loja').replace(/[^a-zA-Z0-9_-]/g, '_');
+  doc.save(`CustoBase_${safeSlug}_${new Date().toISOString().slice(0, 10)}.pdf`);
 }
 
 export function exportFinancialExcel(params: {
+  storeName?: string;
   months: string[];
   rows: IngredientMatrixRow[];
   dashboard?: DashboardPayload | null;
   recipes?: RecipeDetail[];
   products?: ProductDetail[];
-  alerts?: PriceAlertRow[];
 }): void {
   const wb = XLSX.utils.book_new();
 
   if (params.dashboard) {
     const k = params.dashboard.kpis;
     const summaryData = [
-      ['CustoBase — Relatório Financeiro Mensal e Inflação 12 Meses'],
-      ['Projeto Firebase', FIREBASE_CONFIG.projectId],
+      ['CustoBase — Relatório Financeiro de Insumos e CMV'],
+      ['Unidade / Loja', params.storeName || 'Loja Matriz'],
       ['Gerado em', new Date().toLocaleString('pt-BR')],
       ['Competência Mais Recente', params.dashboard.latestMonth],
       [],
@@ -148,12 +172,13 @@ export function exportFinancialExcel(params: {
       ['Inflação Mensal (MoM %)', k.momInflationPct],
       ['Inflação Acumulada 12 Meses (%)', k.trailing12mInflationPct],
       ['Ingredientes Monitorados', k.trackedIngredients],
-      ['Alertas de Margem Abertos', k.openAlerts],
+      ['Insumos Acima do Limite Mensal', k.outlierIngredientsCount],
       ['CMV Médio (%)', k.avgCmvPct],
-      ['Produtos Abaixo da Margem Meta', k.productsBelowMargin],
+      ['Margem Média (%)', k.avgMarginPct],
+      ['Lucro Bruto Mensal Estimado (R$)', k.monthlyGrossProfit],
+      ['Produtos Abaixo da Meta', k.productsBelowMargin],
     ];
-    const wsSummary = XLSX.utils.aoa_to_sheet(summaryData);
-    XLSX.utils.book_append_sheet(wb, wsSummary, 'Resumo Financeiro');
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(summaryData), 'Resumo Executivo');
   }
 
   const matrixRows = params.rows.map((r) => {
@@ -164,7 +189,7 @@ export function exportFinancialExcel(params: {
       Unidade: r.unit,
       'Custo Base (R$)': r.base_cost ?? '',
       Fornecedor: r.supplier,
-      'Margem Alerta (%)': r.alert_threshold_pct,
+      'Limite Variação (%)': r.alert_threshold_pct,
     };
     for (const m of params.months) {
       record[formatMonthShort(m)] = r.prices[m] ?? '';
@@ -173,42 +198,55 @@ export function exportFinancialExcel(params: {
     record['Inflação 12 Meses (%)'] = r.status === 'sem_cotacao' ? '' : r.trailing12mPct;
     return record;
   });
-  const wsMatrix = XLSX.utils.json_to_sheet(matrixRows);
-  XLSX.utils.book_append_sheet(wb, wsMatrix, 'Cotações 12 Meses');
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(matrixRows), 'Planilha de Custos');
 
   if (params.products && params.products.length > 0) {
     const prodSheet = params.products.map((p) => ({
       SKU: p.sku,
+      Categoria: p.category,
+      Subgrupo: p.subcategory,
       Produto: p.name,
-      'Custo Receita (R$)': p.recipeCost,
-      'Embalagem (R$)': p.packaging_cost,
-      'CMV Total (R$)': p.totalCmv,
-      'Preço Venda (R$)': p.selling_price,
-      'Margem Atual (%)': p.grossMarginPct,
+      'Custo Atual (R$)': p.hasCost ? p.totalCmv : '',
+      'Origem Custo': p.hasManualCostLatest ? 'Manual' : p.recipe_id ? 'Automático' : 'Pendente',
+      'Preço Venda (R$)': p.hasPrice ? p.selling_price : '',
+      'CMV (%)': p.hasPrice && p.hasCost ? p.cmvPct : '',
+      'Margem (R$)': p.hasPrice && p.hasCost ? p.grossMarginValue : '',
+      'Margem Atual (%)': p.hasPrice && p.hasCost ? p.grossMarginPct : '',
       'Margem Meta (%)': p.target_margin_pct,
-      'Preço Sugerido (R$)': p.suggestedPrice,
+      'Preço Sugerido (R$)': p.suggestedPrice > 0 ? p.suggestedPrice : '',
       'Volume Mensal': p.monthly_volume,
-      'Receita Mensal (R$)': p.monthlyRevenue,
+      'Lucro Bruto Mensal (R$)': p.hasPrice ? p.monthlyProfit : '',
     }));
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(prodSheet), 'Produtos e CMV');
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(prodSheet), 'Resumo CMV');
+
+    // Month-by-month projection rows (for priced or costed items)
+    const monthlyCmvRows: Array<Record<string, string | number>> = [];
+    for (const p of params.products) {
+      if (!p.hasPrice && !p.hasCost) continue;
+      for (const ym of params.months) {
+        const c = p.monthly[ym];
+        if (!c || (!c.hasPrice && !c.hasCost)) continue;
+        monthlyCmvRows.push({
+          SKU: p.sku,
+          Categoria: p.category,
+          Produto: p.name,
+          Competência: formatMonthShort(ym),
+          'Custo Efetivo (R$)': c.hasCost ? c.effectiveCost : '',
+          'Origem Custo': c.isManualCost ? 'Manual' : 'Automático',
+          'Preço de Venda (R$)': c.hasPrice ? c.sellingPrice : '',
+          'CMV (%)': c.hasPrice && c.hasCost ? c.cmvPct : '',
+          'Margem (R$)': c.hasPrice && c.hasCost ? c.marginValue : '',
+          'Margem (%)': c.hasPrice && c.hasCost ? c.marginPct : '',
+        });
+      }
+    }
+    if (monthlyCmvRows.length > 0) {
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(monthlyCmvRows), 'Projeção Mensal CMV');
+    }
   }
 
-  if (params.alerts && params.alerts.length > 0) {
-    const alertSheet = params.alerts.map((a) => ({
-      Ingrediente: a.ingredient_name,
-      Categoria: a.category_name,
-      Competência: a.year_month,
-      'Preço Anterior (R$)': a.previous_price,
-      'Preço Atual (R$)': a.current_price,
-      'Variação (%)': a.variation_pct,
-      'Limite (%)': a.threshold_pct,
-      Severidade: a.severity,
-      Status: a.status,
-    }));
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(alertSheet), 'Alertas de Margem');
-  }
-
-  XLSX.writeFile(wb, `CustoBase_Relatorio_Mensal_${new Date().toISOString().slice(0, 10)}.xlsx`);
+  const safeSlug = (params.storeName || 'Loja').replace(/[^a-zA-Z0-9_-]/g, '_');
+  XLSX.writeFile(wb, `CustoBase_${safeSlug}_${new Date().toISOString().slice(0, 10)}.xlsx`);
 }
 
 export async function parseLocalSpreadsheetFile(
@@ -220,53 +258,6 @@ export async function parseLocalSpreadsheetFile(
   const sheet = wb.Sheets[sheetName];
   const rows = XLSX.utils.sheet_to_json<(string | number)[]>(sheet, { header: 1, defval: '' });
   return { sheetName, rows };
-}
-
-export function exportCompliancePdf(summary: {
-  collectedAt: string;
-  projectId: string;
-  databaseId: string;
-  authDomain: string;
-  categoriesCount: number;
-  ingredientsCount: number;
-  recipesCount: number;
-  productsCount: number;
-  openAlertsCount: number;
-  transactionsCount: number;
-  auditCount: number;
-  backupCount: number;
-  offlineCacheEnabled: boolean;
-}): void {
-  const doc = new jsPDF({ orientation: 'portrait', unit: 'pt', format: 'a4' });
-  doc.setFillColor(15, 23, 42);
-  doc.rect(0, 0, doc.internal.pageSize.getWidth(), 56, 'F');
-  doc.setTextColor(255, 255, 255);
-  doc.setFontSize(14);
-  doc.setFont('helvetica', 'bold');
-  doc.text('CustoBase — Relatório de Arquitetura Cloud & Conformidade Firebase', 36, 30);
-  doc.setFontSize(9);
-  doc.setFont('helvetica', 'normal');
-  doc.text(`Coletado em ${new Date(summary.collectedAt).toLocaleString('pt-BR')} · Projeto ${summary.projectId}`, 36, 44);
-
-  autoTable(doc, {
-    startY: 76,
-    head: [['Componente / Indicador', 'Status / Valor']],
-    body: [
-      ['Projeto Firebase Hosting', summary.projectId],
-      ['Banco Cloud Firestore (Named DB)', summary.databaseId],
-      ['Domínio de Autenticação', summary.authDomain],
-      ['Cache Offline IndexedDB + PWA', summary.offlineCacheEnabled ? 'Ativo (Multi-Tab)' : 'Padrão'],
-      ['Categorias / Ingredientes Oficiais', `${summary.categoriesCount} categorias · ${summary.ingredientsCount} ingredientes`],
-      ['Receitas / Produtos Monitorados', `${summary.recipesCount} receitas · ${summary.productsCount} produtos`],
-      ['Alertas de Margem em Aberto', String(summary.openAlertsCount)],
-      ['Transações Financeiras / Logs Auditoria', `${summary.transactionsCount} transações · ${summary.auditCount} registros`],
-      ['Backups Registrados (Drive/JSON)', String(summary.backupCount)],
-    ],
-    headStyles: { fillColor: [4, 120, 87], textColor: 255 },
-    margin: { left: 36, right: 36 },
-  });
-
-  doc.save(`CustoBase_Conformidade_Firebase_${new Date().toISOString().slice(0, 10)}.pdf`);
 }
 
 export function downloadTextFile(filename: string, content: string, mime = 'text/plain;charset=utf-8'): void {
