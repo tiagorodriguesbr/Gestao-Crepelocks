@@ -9,6 +9,7 @@ import type {
   RecipeDetail,
 } from '../types';
 import { formatCurrencyBRL, formatMonthShort, formatPercentSigned } from './api';
+import { FIREBASE_CONFIG } from './firebase';
 
 export function exportComparativePdf(params: {
   title?: string;
@@ -29,7 +30,7 @@ export function exportComparativePdf(params: {
   doc.text(params.title || 'CustoBase — Relatório Financeiro e Inflação de Ingredientes (12 Meses)', 36, 30);
   doc.setFontSize(9);
   doc.setFont('helvetica', 'normal');
-  doc.text(`Gerado em ${nowStr} · Base SQLite Local Normalizada`, 36, 45);
+  doc.text(`Gerado em ${nowStr} · Cloud Firestore (${FIREBASE_CONFIG.projectId})`, 36, 45);
 
   doc.setTextColor(15, 23, 42);
   let y = 76;
@@ -58,7 +59,6 @@ export function exportComparativePdf(params: {
     y = (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 20;
   }
 
-  // Last 6 visible months + Base + MoM + 12m for clean fit on landscape A4
   const recentMonths = params.months.slice(-6);
   doc.setFontSize(10);
   doc.setFont('helvetica', 'bold');
@@ -136,11 +136,11 @@ export function exportFinancialExcel(params: {
 }): void {
   const wb = XLSX.utils.book_new();
 
-  // Sheet 1: Executive Summary
   if (params.dashboard) {
     const k = params.dashboard.kpis;
     const summaryData = [
       ['CustoBase — Relatório Financeiro Mensal e Inflação 12 Meses'],
+      ['Projeto Firebase', FIREBASE_CONFIG.projectId],
       ['Gerado em', new Date().toLocaleString('pt-BR')],
       ['Competência Mais Recente', params.dashboard.latestMonth],
       [],
@@ -156,7 +156,6 @@ export function exportFinancialExcel(params: {
     XLSX.utils.book_append_sheet(wb, wsSummary, 'Resumo Financeiro');
   }
 
-  // Sheet 2: 12-Month Cost Matrix
   const matrixRows = params.rows.map((r) => {
     const record: Record<string, string | number> = {
       SKU: r.sku,
@@ -177,7 +176,6 @@ export function exportFinancialExcel(params: {
   const wsMatrix = XLSX.utils.json_to_sheet(matrixRows);
   XLSX.utils.book_append_sheet(wb, wsMatrix, 'Cotações 12 Meses');
 
-  // Sheet 3: Products & CMV
   if (params.products && params.products.length > 0) {
     const prodSheet = params.products.map((p) => ({
       SKU: p.sku,
@@ -195,7 +193,6 @@ export function exportFinancialExcel(params: {
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(prodSheet), 'Produtos e CMV');
   }
 
-  // Sheet 4: Alerts
   if (params.alerts && params.alerts.length > 0) {
     const alertSheet = params.alerts.map((a) => ({
       Ingrediente: a.ingredient_name,
@@ -225,29 +222,20 @@ export async function parseLocalSpreadsheetFile(
   return { sheetName, rows };
 }
 
-export function exportCompliancePdf(telemetry: {
+export function exportCompliancePdf(summary: {
   collectedAt: string;
-  runtime: {
-    nodeVersion: string;
-    platform: string;
-    uptimeSeconds: number;
-    cpuCores: number;
-    rssMb: number;
-    heapUsedMb: number;
-    hostMemPct: number;
-  };
-  http: {
-    totalRequests: number;
-    totalErrors: number;
-    avgLatencyMs: number;
-    p95LatencyMs: number;
-  };
-  database: {
-    fileSizeBytes: number;
-    totalRows: number;
-    openAlerts: number;
-    auditCount: number;
-  };
+  projectId: string;
+  databaseId: string;
+  authDomain: string;
+  categoriesCount: number;
+  ingredientsCount: number;
+  recipesCount: number;
+  productsCount: number;
+  openAlertsCount: number;
+  transactionsCount: number;
+  auditCount: number;
+  backupCount: number;
+  offlineCacheEnabled: boolean;
 }): void {
   const doc = new jsPDF({ orientation: 'portrait', unit: 'pt', format: 'a4' });
   doc.setFillColor(15, 23, 42);
@@ -255,30 +243,30 @@ export function exportCompliancePdf(telemetry: {
   doc.setTextColor(255, 255, 255);
   doc.setFontSize(14);
   doc.setFont('helvetica', 'bold');
-  doc.text('CustoBase — Relatório de Conformidade e Capacidade', 36, 30);
+  doc.text('CustoBase — Relatório de Arquitetura Cloud & Conformidade Firebase', 36, 30);
   doc.setFontSize(9);
   doc.setFont('helvetica', 'normal');
-  doc.text(`Coletado em ${new Date(telemetry.collectedAt).toLocaleString('pt-BR')}`, 36, 44);
+  doc.text(`Coletado em ${new Date(summary.collectedAt).toLocaleString('pt-BR')} · Projeto ${summary.projectId}`, 36, 44);
 
   autoTable(doc, {
     startY: 76,
-    head: [['Métrica de Infraestrutura', 'Valor Medido']],
+    head: [['Componente / Indicador', 'Status / Valor']],
     body: [
-      ['Runtime Node.js / Plataforma', `${telemetry.runtime.nodeVersion} · ${telemetry.runtime.platform}`],
-      ['Tempo de Atividade (Uptime)', `${telemetry.runtime.uptimeSeconds} s`],
-      ['Memória RSS / Heap Utilizado', `${telemetry.runtime.rssMb} MB / ${telemetry.runtime.heapUsedMb} MB`],
-      ['Uso de RAM do Host', `${telemetry.runtime.hostMemPct}% (${telemetry.runtime.cpuCores} vCPUs)`],
-      ['Total de Requisições API / Erros 5xx', `${telemetry.http.totalRequests} / ${telemetry.http.totalErrors}`],
-      ['Latência Média / P95', `${telemetry.http.avgLatencyMs} ms / ${telemetry.http.p95LatencyMs} ms`],
-      ['Tamanho Banco SQLite em Disco', `${(telemetry.database.fileSizeBytes / 1024).toFixed(1)} KB`],
-      ['Total de Registros / Logs de Auditoria', `${telemetry.database.totalRows} / ${telemetry.database.auditCount}`],
-      ['Alertas de Margem em Aberto', String(telemetry.database.openAlerts)],
+      ['Projeto Firebase Hosting', summary.projectId],
+      ['Banco Cloud Firestore (Named DB)', summary.databaseId],
+      ['Domínio de Autenticação', summary.authDomain],
+      ['Cache Offline IndexedDB + PWA', summary.offlineCacheEnabled ? 'Ativo (Multi-Tab)' : 'Padrão'],
+      ['Categorias / Ingredientes Oficiais', `${summary.categoriesCount} categorias · ${summary.ingredientsCount} ingredientes`],
+      ['Receitas / Produtos Monitorados', `${summary.recipesCount} receitas · ${summary.productsCount} produtos`],
+      ['Alertas de Margem em Aberto', String(summary.openAlertsCount)],
+      ['Transações Financeiras / Logs Auditoria', `${summary.transactionsCount} transações · ${summary.auditCount} registros`],
+      ['Backups Registrados (Drive/JSON)', String(summary.backupCount)],
     ],
     headStyles: { fillColor: [4, 120, 87], textColor: 255 },
     margin: { left: 36, right: 36 },
   });
 
-  doc.save(`CustoBase_Conformidade_Capacidade_${new Date().toISOString().slice(0, 10)}.pdf`);
+  doc.save(`CustoBase_Conformidade_Firebase_${new Date().toISOString().slice(0, 10)}.pdf`);
 }
 
 export function downloadTextFile(filename: string, content: string, mime = 'text/plain;charset=utf-8'): void {

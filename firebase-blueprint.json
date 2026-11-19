@@ -1,0 +1,669 @@
+{
+  "entities": {
+    "AdminMarker": {
+      "title": "AdminMarker",
+      "description": "Trusted administrator grant document keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "grantedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "grantedBy", "createdAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated team member profile with PII isolated to owner or admin.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin", "funcionario"]
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "workspaceOwnerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "name", "email", "role", "active", "createdAt", "updatedAt"]
+    },
+    "WorkspaceMeta": {
+      "title": "WorkspaceMeta",
+      "description": "Master workspace metadata holding membership list, seed state, and retention configuration.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "seeded": {
+          "type": "boolean"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "memberIds": {
+          "type": "array",
+          "description": "Bounded list of authorized workspace member UIDs (max 25)."
+        },
+        "retentionAuditDays": {
+          "type": "number"
+        },
+        "retentionAlertsDays": {
+          "type": "number"
+        },
+        "retentionBackupsDays": {
+          "type": "number"
+        },
+        "lastRetentionRunAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "seeded", "ownerId", "memberIds", "retentionAuditDays", "retentionAlertsDays", "retentionBackupsDays", "createdAt", "updatedAt"]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Official ingredient category with display order and monthly alert threshold.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "alertThresholdPct": {
+          "type": "number"
+        },
+        "sortOrder": {
+          "type": "number"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "memberIds": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "name", "description", "alertThresholdPct", "sortOrder", "ownerId", "memberIds", "createdAt", "updatedAt"]
+    },
+    "Ingredient": {
+      "title": "Ingredient",
+      "description": "Official ingredient with base cost, unit, alert threshold, and 12-month price map.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sku": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "categoryId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "categoryName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "categorySortOrder": {
+          "type": "number"
+        },
+        "unit": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20
+        },
+        "supplier": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "packageSize": {
+          "type": "number"
+        },
+        "baseCost": {
+          "type": "number",
+          "description": "Nullable official base cost in BRL (null when awaiting first quotation)."
+        },
+        "alertThresholdPct": {
+          "type": "number"
+        },
+        "prices": {
+          "type": "object",
+          "description": "Map of YYYY-MM keys to positive unit prices in BRL (max 36 months)."
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "sortOrder": {
+          "type": "number"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "memberIds": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "sku", "name", "categoryId", "categoryName", "categorySortOrder", "unit", "supplier", "packageSize", "alertThresholdPct", "prices", "active", "sortOrder", "ownerId", "memberIds", "createdAt", "updatedAt"]
+    },
+    "Recipe": {
+      "title": "Recipe",
+      "description": "Technical sheet linking official ingredients with quantities, loss factors, and overhead.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "yieldPortions": {
+          "type": "number"
+        },
+        "prepMinutes": {
+          "type": "number"
+        },
+        "laborOverhead": {
+          "type": "number"
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "items": {
+          "type": "array",
+          "description": "Bounded list of recipe ingredient items (max 30)."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "memberIds": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "name", "category", "yieldPortions", "prepMinutes", "laborOverhead", "notes", "items", "ownerId", "memberIds", "createdAt", "updatedAt"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Menu product linked to a recipe with selling price, packaging cost, and margin target.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sku": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "recipeId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "sellingPrice": {
+          "type": "number"
+        },
+        "packagingCost": {
+          "type": "number"
+        },
+        "targetMarginPct": {
+          "type": "number"
+        },
+        "monthlyVolume": {
+          "type": "number"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "memberIds": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "sku", "name", "sellingPrice", "packagingCost", "targetMarginPct", "monthlyVolume", "ownerId", "memberIds", "createdAt", "updatedAt"]
+    },
+    "PriceAlert": {
+      "title": "PriceAlert",
+      "description": "Automatic price variation alert when monthly increase exceeds threshold.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ingredientId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "ingredientName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "sku": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "unit": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "categoryName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "yearMonth": {
+          "type": "string",
+          "pattern": "^20[2-9][0-9]-(0[1-9]|1[0-2])$",
+          "maxLength": 7
+        },
+        "previousPrice": {
+          "type": "number"
+        },
+        "currentPrice": {
+          "type": "number"
+        },
+        "variationPct": {
+          "type": "number"
+        },
+        "thresholdPct": {
+          "type": "number"
+        },
+        "severity": {
+          "type": "string",
+          "enum": ["aviso", "critico"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["aberto", "reconhecido", "resolvido"]
+        },
+        "notifiedChannels": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "memberIds": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ingredientId", "ingredientName", "sku", "categoryName", "yearMonth", "previousPrice", "currentPrice", "variationPct", "thresholdPct", "severity", "status", "notifiedChannels", "createdByUid", "ownerId", "memberIds", "createdAt", "updatedAt"]
+    },
+    "Transaction": {
+      "title": "Transaction",
+      "description": "Positive-amount purchase or cost adjustment transaction linked to category and user.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "transactionDate": {
+          "type": "string",
+          "pattern": "^20[2-9][0-9]-[0-1][0-9]-[0-3][0-9]$",
+          "maxLength": 10
+        },
+        "categoryId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "categoryName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "ingredientId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "ingredientName": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "userName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "type": {
+          "type": "string",
+          "enum": ["compra", "ajuste", "receita"]
+        },
+        "quantity": {
+          "type": "number"
+        },
+        "unitAmount": {
+          "type": "number"
+        },
+        "totalAmount": {
+          "type": "number"
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "memberIds": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "transactionDate", "categoryId", "categoryName", "userId", "userName", "type", "quantity", "unitAmount", "totalAmount", "notes", "ownerId", "memberIds", "createdAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable audit trail record for writes, imports, backups, and retention actions.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "tableName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "recordId": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "action": {
+          "type": "string",
+          "enum": ["INSERT", "UPDATE", "DELETE", "IMPORT", "BACKUP", "RESTORE", "RETENTION", "SEED"]
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "userEmail": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "memberIds": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "tableName", "action", "userId", "userEmail", "summary", "ownerId", "memberIds", "createdAt"]
+    },
+    "BackupRecord": {
+      "title": "BackupRecord",
+      "description": "Metadata record for JSON snapshots saved to Google Drive or downloaded locally.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "destination": {
+          "type": "string",
+          "enum": ["google_drive", "json_snapshot"]
+        },
+        "filename": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "sizeBytes": {
+          "type": "number"
+        },
+        "driveFileId": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "checksumSha256": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdByEmail": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "memberIds": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "destination", "filename", "sizeBytes", "checksumSha256", "createdByUid", "createdByEmail", "ownerId", "memberIds", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminMarker" },
+      "description": "Trusted administrator grant documents."
+    },
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Authenticated user profiles with RBAC role and PII isolation."
+    },
+    "/workspaceMeta/{metaId}": {
+      "schema": { "$ref": "#/entities/WorkspaceMeta" },
+      "description": "Master workspace membership and retention configuration."
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "10 official ingredient categories ordered by sortOrder."
+    },
+    "/ingredients/{ingredientId}": {
+      "schema": { "$ref": "#/entities/Ingredient" },
+      "description": "114 official ingredients with baseCost and 12-month price history map."
+    },
+    "/recipes/{recipeId}": {
+      "schema": { "$ref": "#/entities/Recipe" },
+      "description": "Technical sheets referencing official ingredients."
+    },
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Menu products with CMV and margin targets."
+    },
+    "/alerts/{alertId}": {
+      "schema": { "$ref": "#/entities/PriceAlert" },
+      "description": "Automatic margin threshold alerts."
+    },
+    "/transactions/{transactionId}": {
+      "schema": { "$ref": "#/entities/Transaction" },
+      "description": "Financial purchase and adjustment ledger."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable operational audit logs."
+    },
+    "/backupHistory/{backupId}": {
+      "schema": { "$ref": "#/entities/BackupRecord" },
+      "description": "Cloud and local snapshot history."
+    }
+  }
+}

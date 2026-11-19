@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   ResponsiveContainer,
   BarChart,
@@ -10,59 +10,54 @@ import {
   Legend,
 } from 'recharts';
 import { ChevronDown, ChevronRight, AlertTriangle, CheckCircle2 } from 'lucide-react';
-import { apiFetch, formatCurrencyBRL, formatPercentSigned } from '../lib/api';
-import type { ProductDetail, RecipeDetail } from '../types';
+import { formatCurrencyBRL, formatPercentSigned } from '../lib/api';
+import { updateProductPriceFs } from '../lib/firestoreStore';
+import type { AuthUser, FsWorkspaceMeta, ProductDetail, RecipeDetail } from '../types';
 
 interface RecipesCmvViewProps {
-  onDataMutated: () => void;
+  user: AuthUser;
+  meta: FsWorkspaceMeta | null;
+  recipes: RecipeDetail[];
+  products: ProductDetail[];
+  loading: boolean;
   onNotify: (msg: string, tone?: 'info' | 'warn' | 'error') => void;
 }
 
-export const RecipesCmvView: React.FC<RecipesCmvViewProps> = ({ onDataMutated, onNotify }) => {
-  const [recipes, setRecipes] = useState<RecipeDetail[]>([]);
-  const [products, setProducts] = useState<ProductDetail[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [expandedRecipe, setExpandedRecipe] = useState<number | null>(null);
-  const [editingProdId, setEditingProdId] = useState<number | null>(null);
+export const RecipesCmvView: React.FC<RecipesCmvViewProps> = ({
+  user,
+  meta,
+  recipes,
+  products,
+  loading,
+  onNotify,
+}) => {
+  const [expandedRecipe, setExpandedRecipe] = useState<string | null>(null);
+  const [editingProdId, setEditingProdId] = useState<string | null>(null);
   const [priceDraft, setPriceDraft] = useState('');
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    try {
-      const data = await apiFetch<{ recipes: RecipeDetail[]; products: ProductDetail[] }>(
-        '/api/recipes',
-      );
-      setRecipes(data.recipes);
-      setProducts(data.products);
-      if (data.recipes.length > 0 && expandedRecipe === null) {
-        setExpandedRecipe(data.recipes[0].id);
-      }
-    } catch (err) {
-      onNotify((err as Error).message, 'error');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
   useEffect(() => {
-    void loadData();
-  }, [loadData]);
+    if (recipes.length > 0 && expandedRecipe === null) {
+      setExpandedRecipe(recipes[0].id);
+    }
+  }, [recipes, expandedRecipe]);
 
-  const handleSavePrice = async (prodId: number) => {
+  const handleSavePrice = async (prod: ProductDetail) => {
+    if (!meta) return;
     const val = Number(priceDraft.replace(',', '.'));
     if (!(val > 0)) {
       onNotify('Preço de venda deve ser positivo.', 'error');
       return;
     }
     try {
-      await apiFetch(`/api/products/${prodId}`, {
-        method: 'PUT',
-        body: JSON.stringify({ sellingPrice: val }),
+      await updateProductPriceFs({
+        user,
+        meta,
+        productId: prod.id,
+        productName: prod.name,
+        sellingPrice: val,
       });
       setEditingProdId(null);
-      await loadData();
-      onDataMutated();
-      onNotify('Preço de venda recalculado com sucesso.', 'info');
+      onNotify('Preço de venda atualizado no Cloud Firestore.', 'info');
     } catch (err) {
       onNotify((err as Error).message, 'error');
     }
@@ -87,14 +82,13 @@ export const RecipesCmvView: React.FC<RecipesCmvViewProps> = ({ onDataMutated, o
     <div className="space-y-8">
       <div>
         <p className="text-xs text-slate-500 dark:text-slate-400">
-          Recálculo Automático · Fichas Técnicas integradas às cotações vigentes do mês atual
+          Recálculo Automático em Tempo Real · Fichas Técnicas integradas às cotações vigentes
         </p>
         <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
           Receitas, Fichas Técnicas e CMV de Produtos
         </h1>
       </div>
 
-      {/* Products Margin Table */}
       <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
         <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
           <div>
@@ -148,14 +142,14 @@ export const RecipesCmvView: React.FC<RecipesCmvViewProps> = ({ onDataMutated, o
                           value={priceDraft}
                           onChange={(e) => setPriceDraft(e.target.value)}
                           onKeyDown={(e) => {
-                            if (e.key === 'Enter') void handleSavePrice(p.id);
+                            if (e.key === 'Enter') void handleSavePrice(p);
                             if (e.key === 'Escape') setEditingProdId(null);
                           }}
                           className="w-20 rounded border border-emerald-600 bg-white dark:bg-slate-950 px-1.5 py-1 text-right text-xs font-mono"
                         />
                         <button
                           type="button"
-                          onClick={() => void handleSavePrice(p.id)}
+                          onClick={() => void handleSavePrice(p)}
                           className="text-xs font-medium text-emerald-700 dark:text-emerald-400 px-1"
                         >
                           OK
@@ -215,7 +209,6 @@ export const RecipesCmvView: React.FC<RecipesCmvViewProps> = ({ onDataMutated, o
         </div>
       </section>
 
-      {/* Margin Comparison Chart + Expandable Technical Sheets */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
         <section className="xl:col-span-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6">
           <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">

@@ -1,5 +1,6 @@
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
+import http from 'http';
 import fs from 'fs';
 import path from 'path';
 import {
@@ -1735,12 +1736,20 @@ async function createServer() {
     req.on('close', () => clearInterval(keepAlive));
   });
 
+  const httpServer = http.createServer(app);
+
   // ---------------------- VITE / STATIC SERVING ----------------------
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
+    const disableHmr = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        ws: { server: httpServer },
+        hmr: !disableHmr,
+        watch: disableHmr ? null : {},
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -1761,7 +1770,7 @@ async function createServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     recordLog('INFO', 'Server', `CustoBase em execução em http://0.0.0.0:${PORT}`);
     console.log(`CustoBase running on http://0.0.0.0:${PORT}`);
   });

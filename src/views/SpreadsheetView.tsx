@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   Search,
   Plus,
@@ -10,13 +10,28 @@ import {
   AlertTriangle,
   Layers,
 } from 'lucide-react';
-import { apiFetch, formatCurrencyBRL, formatMonthShort, formatPercentSigned } from '../lib/api';
+import { formatCurrencyBRL, formatMonthShort, formatPercentSigned } from '../lib/api';
+import { computeIngredientMatrix } from '../lib/analytics';
+import {
+  createIngredientFs,
+  deleteIngredientFs,
+  upsertMonthlyQuotationFs,
+} from '../lib/firestoreStore';
 import { ConfirmDialog } from '../components/ConfirmDialog';
-import type { AuthUser, CategoryRow, IngredientMatrixRow } from '../types';
+import type {
+  AuthUser,
+  CategoryRow,
+  FsIngredientDoc,
+  FsWorkspaceMeta,
+  IngredientMatrixRow,
+} from '../types';
 
 interface SpreadsheetViewProps {
   user: AuthUser;
-  onDataMutated: () => void;
+  meta: FsWorkspaceMeta | null;
+  categories: CategoryRow[];
+  ingredients: FsIngredientDoc[];
+  loading: boolean;
   onExportPdf: (months: string[], rows: IngredientMatrixRow[]) => void;
   onExportExcel: (months: string[], rows: IngredientMatrixRow[]) => void;
   onNotify: (msg: string, tone?: 'info' | 'warn' | 'error') => void;
@@ -24,7 +39,10 @@ interface SpreadsheetViewProps {
 
 export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
   user,
-  onDataMutated,
+  meta,
+  categories,
+  ingredients,
+  loading,
   onExportPdf,
   onExportExcel,
   onNotify,
@@ -35,18 +53,10 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
   const [endMonth, setEndMonth] = useState('2026-11');
   const [groupByCategory, setGroupByCategory] = useState(true);
 
-  const [months, setMonths] = useState<string[]>([]);
-  const [allMonths, setAllMonths] = useState<string[]>([]);
-  const [rows, setRows] = useState<IngredientMatrixRow[]>([]);
-  const [categories, setCategories] = useState<CategoryRow[]>([]);
-  const [loading, setLoading] = useState(true);
-
-  // Inline cell editing
-  const [editingCell, setEditingCell] = useState<{ ingId: number; ym: string } | null>(null);
+  const [editingCell, setEditingCell] = useState<{ ingId: string; ym: string } | null>(null);
   const [editValue, setEditValue] = useState('');
   const [savingCell, setSavingCell] = useState(false);
 
-  // Modals
   const [showNewIng, setShowNewIng] = useState(false);
   const [newIng, setNewIng] = useState({
     sku: '',
@@ -61,48 +71,38 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
   const [deleteTarget, setDeleteTarget] = useState<IngredientMatrixRow | null>(null);
   const [deleting, setDeleting] = useState(false);
 
-  const loadMatrix = useCallback(async () => {
-    setLoading(true);
-    try {
-      const qs = new URLSearchParams();
-      if (search.trim()) qs.set('search', search.trim());
-      if (categoryId) qs.set('categoryId', categoryId);
-      if (startMonth) qs.set('startMonth', startMonth);
-      if (endMonth) qs.set('endMonth', endMonth);
-      const data = await apiFetch<{
-        months: string[];
-        allMonths: string[];
-        rows: IngredientMatrixRow[];
-        categories: CategoryRow[];
-      }>(`/api/ingredients?${qs.toString()}`);
-      setMonths(data.months);
-      setAllMonths(data.allMonths);
-      setRows(data.rows);
-      setCategories(data.categories);
-      if (!newIng.categoryId && data.categories.length > 0) {
-        setNewIng((prev) => ({ ...prev, categoryId: String(data.categories[0].id) }));
-      }
-    } catch (err) {
-      onNotify((err as Error).message, 'error');
-    } finally {
-      setLoading(false);
-    }
-  }, [search, categoryId, startMonth, endMonth]);
-
   useEffect(() => {
-    const timer = setTimeout(() => {
-      void loadMatrix();
-    }, 150);
-    return () => clearTimeout(timer);
-  }, [loadMatrix]);
+    if (!newIng.categoryId && categories.length > 0) {
+      setNewIng((prev) => ({ ...prev, categoryId: categories[0].id }));
+    }
+  }, [categories, newIng.categoryId]);
 
-  const startEdit = (ingId: number, ym: string, currentVal?: number) => {
+  const { months, allMonths, rows } = useMemo(
+    () =>
+      computeIngredientMatrix(ingredients, {
+        search,
+        categoryId: categoryId || undefined,
+        startMonth,
+        endMonth,
+      }),
+    [ingredients, search, categoryId, startMonth, endMonth],
+  );
+
+  const ingDocMap = useMemo(() => {
+    const m = new Map<string, FsIngredientDoc>();
+    for (const i of ingredients) m.set(i.id, i);
+    return m;
+  }, [ingredients]);
+
+  const startEdit = (ingId: string, ym: string, currentVal?: number) => {
     setEditingCell({ ingId, ym });
     setEditValue(currentVal !== undefined ? String(currentVal) : '');
   };
 
   const commitEdit = async () => {
-    if (!editingCell) return;
+    if (!editingCell || !meta) return;
+    const ingDoc = ingDocMap.get(editingCell.ingId);
+    if (!ingDoc) return;
     const numeric = Number(editValue.replace(',', '.'));
     if (!(numeric > 0)) {
       onNotify('Informe um valor monetário positivo.', 'error');
@@ -110,27 +110,21 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
     }
     setSavingCell(true);
     try {
-      const resp = await apiFetch<{ alertTriggered: boolean; variationPct: number | null }>(
-        '/api/quotations',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            ingredientId: editingCell.ingId,
-            yearMonth: editingCell.ym,
-            unitPrice: numeric,
-          }),
-        },
-      );
+      const resp = await upsertMonthlyQuotationFs({
+        user,
+        meta,
+        ingredient: ingDoc,
+        yearMonth: editingCell.ym,
+        unitPrice: numeric,
+      });
       setEditingCell(null);
-      await loadMatrix();
-      onDataMutated();
       if (resp.alertTriggered && resp.variationPct !== null) {
         onNotify(
           `Cotação gravada. Alerta automático disparado: variação de ${formatPercentSigned(resp.variationPct)} acima da margem!`,
           'warn',
         );
       } else {
-        onNotify('Cotação mensal atualizada em transação ACID.', 'info');
+        onNotify('Cotação mensal sincronizada no Cloud Firestore.', 'info');
       }
     } catch (err) {
       onNotify((err as Error).message, 'error');
@@ -141,49 +135,56 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
 
   const handleCreateIngredient = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!meta) return;
+    const cat = categories.find((c) => c.id === newIng.categoryId);
+    if (!cat) {
+      onNotify('Selecione uma categoria válida.', 'error');
+      return;
+    }
     try {
-      await apiFetch('/api/ingredients', {
-        method: 'POST',
-        body: JSON.stringify({
-          sku: newIng.sku || undefined,
-          name: newIng.name,
-          categoryId: Number(newIng.categoryId),
-          unit: newIng.unit,
-          supplier: newIng.supplier || 'Fornecedor Oficial',
-          packageSize: Number(newIng.packageSize) || 1,
-          alertThresholdPct: Number(newIng.alertThresholdPct) || 5,
-          initialPrice: Number(newIng.initialPrice.replace(',', '.')),
-          yearMonth: endMonth || '2026-11',
-        }),
+      await createIngredientFs({
+        user,
+        meta,
+        category: cat,
+        existingCount: ingredients.length,
+        sku: newIng.sku || undefined,
+        name: newIng.name,
+        unit: newIng.unit,
+        supplier: newIng.supplier || 'Fornecedor Oficial',
+        packageSize: Number(newIng.packageSize) || 1,
+        alertThresholdPct: Number(newIng.alertThresholdPct) || 5,
+        initialPrice: Number(newIng.initialPrice.replace(',', '.')),
+        yearMonth: endMonth || '2026-11',
       });
       setShowNewIng(false);
       setNewIng({
         sku: '',
         name: '',
-        categoryId: categories[0] ? String(categories[0].id) : '',
+        categoryId: categories[0]?.id || '',
         unit: 'kg',
         supplier: '',
         packageSize: '1',
         alertThresholdPct: '5',
         initialPrice: '',
       });
-      await loadMatrix();
-      onDataMutated();
-      onNotify('Ingrediente oficial cadastrado no SQLite.', 'info');
+      onNotify('Ingrediente oficial cadastrado no Cloud Firestore.', 'info');
     } catch (err) {
       onNotify((err as Error).message, 'error');
     }
   };
 
   const handleDelete = async () => {
-    if (!deleteTarget) return;
+    if (!deleteTarget || !meta) return;
     setDeleting(true);
     try {
-      await apiFetch(`/api/ingredients/${deleteTarget.id}`, { method: 'DELETE' });
-      setDeleteTarget(null);
-      await loadMatrix();
-      onDataMutated();
+      await deleteIngredientFs({
+        user,
+        meta,
+        ingredientId: deleteTarget.id,
+        ingredientName: deleteTarget.name,
+      });
       onNotify(`Ingrediente "${deleteTarget.name}" removido com auditoria registrada.`, 'info');
+      setDeleteTarget(null);
     } catch (err) {
       onNotify((err as Error).message, 'error');
     } finally {
@@ -191,14 +192,12 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
     }
   };
 
-  // Display up to 6 most recent selected months in main grid + full export
   const visibleColumns = months.slice(-6);
   const totalCols = visibleColumns.length + 6;
 
-  // Group rows by category preserving exact backend sort_order
   const groupedRows = useMemo(() => {
-    const groups: Array<{ categoryId: number; categoryName: string; items: IngredientMatrixRow[] }> = [];
-    const map = new Map<number, { categoryId: number; categoryName: string; items: IngredientMatrixRow[] }>();
+    const groups: Array<{ categoryId: string; categoryName: string; items: IngredientMatrixRow[] }> = [];
+    const map = new Map<string, { categoryId: string; categoryName: string; items: IngredientMatrixRow[] }>();
     for (const row of rows) {
       let group = map.get(row.category_id);
       if (!group) {
@@ -352,7 +351,7 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Planilha Editável · Clique em qualquer cotação para ajustar o valor em tempo real
+            Planilha Editável em Tempo Real · Clique em qualquer cotação para atualizar no Cloud Firestore
           </p>
           <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
             Planilha de Custos e Cotações Mensais
@@ -377,8 +376,9 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
           </button>
           <button
             type="button"
+            disabled={!meta}
             onClick={() => setShowNewIng(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-800 whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap"
           >
             <Plus className="w-4 h-4" />
             Novo Ingrediente
@@ -467,7 +467,7 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
               <Layers className="w-3.5 h-3.5" />
               Agrupar por categoria
             </button>
-            <span className="hidden md:inline font-mono">NUMERIC(12,4) · BRL</span>
+            <span className="hidden md:inline font-mono">Firestore · BRL</span>
           </div>
         </div>
         <div className="overflow-x-auto">
@@ -685,7 +685,7 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
       <ConfirmDialog
         open={Boolean(deleteTarget)}
         title="Excluir ingrediente oficial?"
-        description={`A remoção de "${deleteTarget?.name || ''}" eliminará todas as suas cotações históricas nas partições SQLite e será registrada no log de auditoria.`}
+        description={`A remoção de "${deleteTarget?.name || ''}" eliminará o documento e suas cotações históricas no Cloud Firestore, registrando o evento na trilha de auditoria.`}
         confirmLabel="Excluir definitivamente"
         danger
         loading={deleting}

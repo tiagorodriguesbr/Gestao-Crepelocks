@@ -1,27 +1,68 @@
 export type UserRole = 'admin' | 'funcionario';
 
 export interface AuthUser {
-  id: number;
+  uid: string;
   name: string;
   email: string;
   role: UserRole;
-  mfaEnabled: boolean;
+  active: boolean;
+  workspaceOwnerId?: string;
+  photoURL?: string | null;
   createdAt?: string;
 }
 
+export interface FsWorkspaceMeta {
+  id: string;
+  seeded: boolean;
+  ownerId: string;
+  memberIds: string[];
+  retentionAuditDays: number;
+  retentionAlertsDays: number;
+  retentionBackupsDays: number;
+  lastRetentionRunAt: string | null;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
 export interface CategoryRow {
-  id: number;
+  id: string;
   name: string;
   description: string;
   alert_threshold_pct: number;
+  sort_order: number;
+  ownerId?: string;
+  memberIds?: string[];
+}
+
+export interface FsIngredientDoc {
+  id: string;
+  sku: string;
+  name: string;
+  categoryId: string;
+  categoryName: string;
+  categorySortOrder: number;
+  unit: string;
+  supplier: string;
+  packageSize: number;
+  baseCost: number | null;
+  alertThresholdPct: number;
+  prices: Record<string, number>;
+  active: boolean;
+  sortOrder: number;
+  ownerId: string;
+  memberIds: string[];
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface IngredientMatrixRow {
-  id: number;
+  id: string;
   sku: string;
   name: string;
-  category_id: number;
+  category_id: string;
   category_name: string;
+  category_sort_order: number;
+  sort_order: number;
   unit: string;
   supplier: string;
   package_size: number;
@@ -46,7 +87,7 @@ export interface MonthlySeriesPoint {
 }
 
 export interface CategoryInflationStat {
-  id: number;
+  id: string;
   name: string;
   ingredientCount: number;
   avgMomPct: number;
@@ -55,8 +96,8 @@ export interface CategoryInflationStat {
 }
 
 export interface PriceAlertRow {
-  id: number;
-  ingredient_id: number;
+  id: string;
+  ingredient_id: string;
   ingredient_name: string;
   sku: string;
   unit?: string;
@@ -69,6 +110,7 @@ export interface PriceAlertRow {
   severity: 'aviso' | 'critico';
   status: 'aberto' | 'reconhecido' | 'resolvido';
   notified_channels: string;
+  created_by_uid?: string;
   created_at: string;
 }
 
@@ -90,10 +132,31 @@ export interface DashboardPayload {
   categories: CategoryRow[];
 }
 
+export interface FsRecipeItem {
+  ingredientId: string;
+  ingredientName: string;
+  unit: string;
+  quantity: number;
+  lossFactorPct: number;
+}
+
+export interface FsRecipeDoc {
+  id: string;
+  name: string;
+  category: string;
+  yieldPortions: number;
+  prepMinutes: number;
+  laborOverhead: number;
+  notes: string;
+  items: FsRecipeItem[];
+  ownerId: string;
+  memberIds: string[];
+}
+
 export interface RecipeItemDetail {
-  id: number;
-  recipe_id: number;
-  ingredient_id: number;
+  id: string;
+  recipe_id: string;
+  ingredient_id: string;
   ingredient_name: string;
   unit: string;
   quantity: number;
@@ -104,7 +167,7 @@ export interface RecipeItemDetail {
 }
 
 export interface RecipeDetail {
-  id: number;
+  id: string;
   name: string;
   category: string;
   yield_portions: number;
@@ -119,11 +182,24 @@ export interface RecipeDetail {
   items: RecipeItemDetail[];
 }
 
-export interface ProductDetail {
-  id: number;
+export interface FsProductDoc {
+  id: string;
   sku: string;
   name: string;
-  recipe_id: number | null;
+  recipeId: string | null;
+  sellingPrice: number;
+  packagingCost: number;
+  targetMarginPct: number;
+  monthlyVolume: number;
+  ownerId: string;
+  memberIds: string[];
+}
+
+export interface ProductDetail {
+  id: string;
+  sku: string;
+  name: string;
+  recipe_id: string | null;
   selling_price: number;
   packaging_cost: number;
   target_margin_pct: number;
@@ -140,13 +216,13 @@ export interface ProductDetail {
 }
 
 export interface TransactionRow {
-  id: number;
+  id: string;
   transaction_date: string;
-  category_id: number;
+  category_id: string;
   category_name: string;
-  ingredient_id: number | null;
+  ingredient_id: string | null;
   ingredient_name: string | null;
-  user_id: number;
+  user_id: string;
   user_name: string;
   type: 'compra' | 'ajuste' | 'receita';
   quantity: number;
@@ -156,20 +232,9 @@ export interface TransactionRow {
   created_at: string;
 }
 
-export interface WebhookConfigRow {
-  id: number;
-  provider: 'slack' | 'teams' | 'discord' | 'telegram' | 'custom';
-  label: string;
-  webhook_url: string;
-  min_severity: 'aviso' | 'critico';
-  enabled: number;
-  last_tested_at: string | null;
-  last_status: string | null;
-}
-
 export interface BackupHistoryRow {
-  id: number;
-  destination: 'local_sqlite' | 'google_drive' | 'json_snapshot';
+  id: string;
+  destination: 'google_drive' | 'json_snapshot';
   filename: string;
   size_bytes: number;
   drive_file_id: string | null;
@@ -179,24 +244,27 @@ export interface BackupHistoryRow {
 }
 
 export interface AuditLogRow {
-  id: number;
+  id: string;
   table_name: string;
-  record_id: number | null;
+  record_id: string | null;
   action: string;
-  user_id: number | null;
+  user_id: string;
   user_email: string;
-  old_values: string | null;
-  new_values: string | null;
+  summary: string;
   created_at: string;
 }
 
-export interface RetentionPolicyRow {
-  id: number;
-  target_table: string;
-  retention_days: number;
-  auto_backup_before_purge: number;
-  last_run_at: string | null;
-  updated_at: string;
+export interface WorkspaceCollections {
+  meta: FsWorkspaceMeta | null;
+  categories: CategoryRow[];
+  ingredients: FsIngredientDoc[];
+  recipes: FsRecipeDoc[];
+  products: FsProductDoc[];
+  alerts: PriceAlertRow[];
+  transactions: TransactionRow[];
+  auditLogs: AuditLogRow[];
+  backupHistory: BackupHistoryRow[];
+  users: AuthUser[];
 }
 
 export type ActiveTab =

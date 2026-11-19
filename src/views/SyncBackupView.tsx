@@ -5,52 +5,55 @@ import {
   Database,
   FileSpreadsheet,
   HardDrive,
-  Laptop,
   RefreshCw,
   LogOut,
   CheckCircle2,
+  Upload,
 } from 'lucide-react';
-import type { User } from 'firebase/auth';
 import {
   DEFAULT_SPREADSHEET_GID,
   DEFAULT_SPREADSHEET_ID,
+  connectGoogleWorkspace,
+  disconnectGoogleWorkspace,
   downloadDriveBackup,
   extractSpreadsheetInfo,
   fetchSheetValues,
   fetchSpreadsheetMetadata,
   getGoogleAccessToken,
-  googleSignIn,
-  googleSignOut,
-  initGoogleAuth,
   listDriveBackups,
   parseGridToDomain,
+  subscribeWorkspaceToken,
   uploadBackupToDrive,
   type DriveBackupFile,
   type ParsedImportIngredient,
   type ParsedImportProduct,
   type SheetTabMeta,
 } from '../lib/googleWorkspace';
-import { apiFetch, getAuthToken } from '../lib/api';
+import {
+  buildWorkspaceSnapshot,
+  importSheetBatchFs,
+  recordBackupFs,
+  restoreSnapshotBatchFs,
+} from '../lib/firestoreStore';
 import { downloadTextFile, parseLocalSpreadsheetFile } from '../lib/exporters';
 import { GoogleSignInButton } from '../components/GoogleSignInButton';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { PWAInstallButton } from '../components/PWAInstallButton';
-import type { AuthUser, BackupHistoryRow } from '../types';
+import type { AuthUser, WorkspaceCollections } from '../types';
 
 const DEFAULT_SHEET_URL = `https://docs.google.com/spreadsheets/d/${DEFAULT_SPREADSHEET_ID}/edit?gid=${DEFAULT_SPREADSHEET_GID}#gid=${DEFAULT_SPREADSHEET_GID}`;
 
 interface SyncBackupViewProps {
   user: AuthUser;
-  onDataMutated: () => void;
+  workspace: WorkspaceCollections;
   onNotify: (msg: string, tone?: 'info' | 'warn' | 'error') => void;
 }
 
 export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
   user,
-  onDataMutated,
+  workspace,
   onNotify,
 }) => {
-  const [googleUser, setGoogleUser] = useState<User | null>(null);
   const [googleToken, setGoogleToken] = useState<string | null>(getGoogleAccessToken());
   const [connectingGoogle, setConnectingGoogle] = useState(false);
 
@@ -69,82 +72,71 @@ export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
   const [confirmImportOpen, setConfirmImportOpen] = useState(false);
   const [importing, setImporting] = useState(false);
 
-  // Google Drive backup state
+  // Google Drive & Local JSON Backup state
   const [driveBackups, setDriveBackups] = useState<DriveBackupFile[]>([]);
   const [loadingDrive, setLoadingDrive] = useState(false);
   const [confirmUploadDrive, setConfirmUploadDrive] = useState(false);
   const [uploadingDrive, setUploadingDrive] = useState(false);
   const [restoreTarget, setRestoreTarget] = useState<DriveBackupFile | null>(null);
+  const [localRestorePayload, setLocalRestorePayload] = useState<{
+    filename: string;
+    snapshot: Record<string, unknown>;
+  } | null>(null);
   const [restoring, setRestoring] = useState(false);
 
-  // Local backup history
-  const [history, setHistory] = useState<BackupHistoryRow[]>([]);
-
-  const loadHistory = useCallback(async () => {
-    try {
-      const data = await apiFetch<{ history: BackupHistoryRow[] }>('/api/backup/history');
-      setHistory(data.history);
-    } catch {
-      // ignore offline
-    }
+  useEffect(() => {
+    return subscribeWorkspaceToken((tok) => setGoogleToken(tok));
   }, []);
 
-  useEffect(() => {
-    void loadHistory();
-    const unsub = initGoogleAuth(
-      (u, tok) => {
-        setGoogleUser(u);
-        setGoogleToken(tok);
-      },
-      () => {
-        setGoogleUser(null);
-        setGoogleToken(null);
-      },
-    );
-    return () => unsub();
-  }, [loadHistory]);
+  const refreshDriveList = useCallback(
+    async (token: string) => {
+      setLoadingDrive(true);
+      try {
+        const files = await listDriveBackups(token);
+        setDriveBackups(files);
+      } catch (err) {
+        onNotify((err as Error).message, 'error');
+      } finally {
+        setLoadingDrive(false);
+      }
+    },
+    [onNotify],
+  );
 
-  const refreshDriveList = useCallback(async (token: string) => {
-    setLoadingDrive(true);
-    try {
-      const files = await listDriveBackups(token);
-      setDriveBackups(files);
-    } catch (err) {
-      onNotify((err as Error).message, 'error');
-    } finally {
-      setLoadingDrive(false);
+  useEffect(() => {
+    if (googleToken) {
+      void refreshDriveList(googleToken);
     }
-  }, [onNotify]);
+  }, [googleToken, refreshDriveList]);
 
   const handleGoogleConnect = async () => {
     setConnectingGoogle(true);
     try {
-      const res = await googleSignIn();
-      if (res) {
-        setGoogleUser(res.user);
-        setGoogleToken(res.accessToken);
-        onNotify(`Conectado ao Google Workspace como ${res.user.email || res.user.displayName}.`, 'info');
-        void refreshDriveList(res.accessToken);
-      }
+      const res = await connectGoogleWorkspace();
+      setGoogleToken(res.accessToken);
+      onNotify(
+        `Google Sheets e Drive conectados em memória como ${res.user.email || user.email}.`,
+        'info',
+      );
+      void refreshDriveList(res.accessToken);
     } catch (err) {
-      onNotify((err as Error).message || 'Falha ao conectar com o Google.', 'error');
+      onNotify((err as Error).message || 'Falha ao conectar com o Google Workspace.', 'error');
     } finally {
       setConnectingGoogle(false);
     }
   };
 
-  const handleGoogleDisconnect = async () => {
-    await googleSignOut();
-    setGoogleUser(null);
+  const handleGoogleDisconnect = () => {
+    disconnectGoogleWorkspace();
     setGoogleToken(null);
     setSheetMeta(null);
     setDriveBackups([]);
-    onNotify('Sessão Google desconectada da memória.', 'info');
+    onNotify('Token do Google Workspace removido da memória.', 'info');
   };
 
   const handleLoadSpreadsheetMeta = async () => {
     if (!googleToken) {
-      onNotify('Conecte sua conta Google primeiro para acessar a planilha.', 'warn');
+      onNotify('Conecte o Google Sheets & Drive no topo desta tela primeiro.', 'warn');
       return;
     }
     setLoadingSheet(true);
@@ -213,29 +205,25 @@ export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
     e.target.value = '';
   };
 
-  const executeAcidImport = async () => {
-    if (!previewImport) return;
+  const executeFirestoreImport = async () => {
+    if (!previewImport || !workspace.meta) return;
     setImporting(true);
     try {
-      const res = await apiFetch<{
-        importedIngredients: number;
-        importedQuotes: number;
-        importedProducts: number;
-        alertsCreated: number;
-      }>('/api/import/sheet', {
-        method: 'POST',
-        body: JSON.stringify({
-          sourceLabel: previewImport.sourceLabel,
-          replaceExisting,
-          ingredients: previewImport.ingredients,
-          products: previewImport.products,
-        }),
+      const res = await importSheetBatchFs({
+        user,
+        meta: workspace.meta,
+        sourceLabel: previewImport.sourceLabel,
+        replaceExisting,
+        existingCategories: workspace.categories,
+        existingIngredients: workspace.ingredients,
+        existingProducts: workspace.products,
+        ingredients: previewImport.ingredients,
+        products: previewImport.products,
       });
       setConfirmImportOpen(false);
       setPreviewImport(null);
-      onDataMutated();
       onNotify(
-        `Importação SQLite concluída: ${res.importedIngredients} ingredientes, ${res.importedQuotes} cotações e ${res.alertsCreated} alertas.`,
+        `Importação no Cloud Firestore concluída: ${res.importedIngredients} ingredientes, ${res.importedQuotes} cotações e ${res.alertsCreated} alertas.`,
         'info',
       );
     } catch (err) {
@@ -246,29 +234,22 @@ export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
   };
 
   const handleUploadDriveBackup = async () => {
-    if (!googleToken) return;
+    if (!googleToken || !workspace.meta) return;
     setUploadingDrive(true);
     try {
-      const payload = await apiFetch<{
-        filename: string;
-        checksum: string;
-        sizeBytes: number;
-        snapshot: Record<string, unknown>;
-      }>('/api/backup/snapshot');
-      const serialized = JSON.stringify(payload.snapshot, null, 2);
-      const uploaded = await uploadBackupToDrive(payload.filename, serialized, googleToken);
-      await apiFetch('/api/backup/record', {
-        method: 'POST',
-        body: JSON.stringify({
-          destination: 'google_drive',
-          filename: uploaded.name,
-          sizeBytes: payload.sizeBytes,
-          driveFileId: uploaded.id,
-          checksum: payload.checksum,
-        }),
+      const payload = await buildWorkspaceSnapshot(workspace);
+      const uploaded = await uploadBackupToDrive(payload.filename, payload.serialized, googleToken);
+      await recordBackupFs({
+        user,
+        meta: workspace.meta,
+        destination: 'google_drive',
+        filename: uploaded.name,
+        sizeBytes: payload.sizeBytes,
+        driveFileId: uploaded.id,
+        checksumSha256: payload.checksum,
       });
       setConfirmUploadDrive(false);
-      await Promise.all([loadHistory(), refreshDriveList(googleToken)]);
+      await refreshDriveList(googleToken);
       onNotify(`Backup "${uploaded.name}" salvo no Google Drive com sucesso.`, 'info');
     } catch (err) {
       onNotify((err as Error).message, 'error');
@@ -277,20 +258,51 @@ export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
     }
   };
 
+  const handleDownloadJsonSnapshot = async () => {
+    if (!workspace.meta) return;
+    try {
+      const payload = await buildWorkspaceSnapshot(workspace);
+      downloadTextFile(payload.filename, payload.serialized, 'application/json');
+      await recordBackupFs({
+        user,
+        meta: workspace.meta,
+        destination: 'json_snapshot',
+        filename: payload.filename,
+        sizeBytes: payload.sizeBytes,
+        driveFileId: null,
+        checksumSha256: payload.checksum,
+      });
+      onNotify(`Snapshot JSON "${payload.filename}" baixado e registrado na auditoria.`, 'info');
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    }
+  };
+
+  const handlePickLocalJsonRestore = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as Record<string, unknown>;
+      setLocalRestorePayload({ filename: file.name, snapshot: parsed });
+    } catch {
+      onNotify('Arquivo JSON inválido para restauração.', 'error');
+    }
+    e.target.value = '';
+  };
+
   const handleRestoreFromDrive = async () => {
-    if (!googleToken || !restoreTarget) return;
+    if (!googleToken || !restoreTarget || !workspace.meta) return;
     setRestoring(true);
     try {
       const snapshot = await downloadDriveBackup(restoreTarget.id, googleToken);
-      const res = await apiFetch<{ restoredIngredients: number; restoredQuotations: number }>(
-        '/api/backup/restore',
-        {
-          method: 'POST',
-          body: JSON.stringify({ snapshot }),
-        },
-      );
+      const res = await restoreSnapshotBatchFs({
+        user,
+        meta: workspace.meta,
+        current: workspace,
+        snapshot,
+      });
       setRestoreTarget(null);
-      onDataMutated();
       onNotify(
         `Restauração concluída: ${res.restoredIngredients} ingredientes e ${res.restoredQuotations} cotações recuperados.`,
         'info',
@@ -302,70 +314,36 @@ export const SyncBackupView: React.FC<SyncBackupViewProps> = ({
     }
   };
 
-  const handleDownloadSqliteBinary = async () => {
+  const handleRestoreFromLocalJson = async () => {
+    if (!localRestorePayload || !workspace.meta) return;
+    setRestoring(true);
     try {
-      const token = getAuthToken();
-      const res = await fetch('/api/backup/sqlite', {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      const res = await restoreSnapshotBatchFs({
+        user,
+        meta: workspace.meta,
+        current: workspace,
+        snapshot: localRestorePayload.snapshot,
       });
-      if (!res.ok) throw new Error(`Falha ao exportar SQLite (HTTP ${res.status})`);
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `custobase_${new Date().toISOString().slice(0, 10)}.sqlite`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-      await loadHistory();
-      onNotify('Arquivo binário SQLite (.sqlite) baixado com sucesso.', 'info');
+      setLocalRestorePayload(null);
+      onNotify(
+        `Restauração local concluída: ${res.restoredIngredients} ingredientes e ${res.restoredQuotations} cotações recuperados.`,
+        'info',
+      );
     } catch (err) {
       onNotify((err as Error).message, 'error');
+    } finally {
+      setRestoring(false);
     }
   };
 
-  const handleDownloadElectronKit = () => {
-    const electronMain = `// electron-main.cjs — Empacotamento Desktop Windows (.exe) 100% Offline para CustoBase
-// Instale: npm install -D electron electron-builder
-// Compile: npx electron-builder --win nsis
-const { app, BrowserWindow } = require('electron');
-const path = require('path');
-const { spawn } = require('child_process');
-
-let serverProc;
-function createWindow() {
-  const win = new BrowserWindow({
-    width: 1400,
-    height: 900,
-    title: 'CustoBase — Controle de Custos Offline',
-    webPreferences: { nodeIntegration: false, contextIsolation: true },
-  });
-  win.loadURL('http://127.0.0.1:3000');
-}
-
-app.whenReady().then(() => {
-  process.env.NODE_ENV = 'production';
-  process.env.SQLITE_DB_PATH = path.join(app.getPath('userData'), 'custobase.sqlite');
-  serverProc = spawn(process.execPath, [path.join(__dirname, 'server.ts')], { env: process.env });
-  setTimeout(createWindow, 1500);
-});
-
-app.on('window-all-closed', () => {
-  if (serverProc) serverProc.kill();
-  app.quit();
-});
-`;
-    downloadTextFile('electron-main.cjs', electronMain, 'application/javascript');
-    onNotify('Script Electron para geração do executável Windows (.exe) baixado.', 'info');
-  };
+  const history = workspace.backupHistory;
 
   return (
     <div className="space-y-8">
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Integração Oficial · Google Sheets, Backup Google Drive, SQLite Portátil e Modo Offline
+            Integração Oficial · Google Sheets, Backup Google Drive, Snapshots JSON e PWA Offline
           </p>
           <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
             Google Sheets, Backup em Nuvem e Offline
@@ -373,20 +351,20 @@ app.on('window-all-closed', () => {
         </div>
         <div className="flex items-center gap-2.5 shrink-0">
           <PWAInstallButton />
-          {googleUser && googleToken ? (
+          {googleToken ? (
             <button
               type="button"
-              onClick={() => void handleGoogleDisconnect()}
+              onClick={handleGoogleDisconnect}
               className="inline-flex items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
             >
               <LogOut className="w-3.5 h-3.5" />
-              Desconectar ({googleUser.email})
+              Desconectar Sheets/Drive
             </button>
           ) : (
             <GoogleSignInButton
               onClick={() => void handleGoogleConnect()}
               disabled={connectingGoogle}
-              label={connectingGoogle ? 'Conectando...' : 'Entrar com Google'}
+              label={connectingGoogle ? 'Autorizando...' : 'Conectar Sheets & Drive'}
             />
           )}
         </div>
@@ -400,13 +378,13 @@ app.on('window-all-closed', () => {
               Importar Base Oficial do Google Sheets
             </h2>
             <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-              Conecte sua conta Google para ler diretamente os custos de ingredientes, receitas e produtos da sua planilha.
+              Autorize a leitura da sua planilha oficial para atualizar ingredientes, cotações e produtos diretamente no Cloud Firestore.
             </p>
           </div>
-          {googleUser && googleToken && (
+          {googleToken && (
             <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400 shrink-0">
               <CheckCircle2 className="w-4 h-4" />
-              Google Sheets e Drive conectados
+              Google Sheets e Drive autorizados
             </span>
           )}
         </div>
@@ -491,7 +469,7 @@ app.on('window-all-closed', () => {
                   onClick={() => setConfirmImportOpen(true)}
                   className="rounded-lg bg-emerald-700 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap"
                 >
-                  Gravar no SQLite
+                  Gravar no Firestore
                 </button>
               </div>
             </div>
@@ -533,7 +511,7 @@ app.on('window-all-closed', () => {
         )}
       </section>
 
-      {/* Section 2: Google Drive Cloud Backup + Local SQLite / .exe Kit */}
+      {/* Section 2: Google Drive Cloud Backup + Local JSON Snapshot */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
         <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
           <div className="flex items-start justify-between gap-4">
@@ -542,7 +520,7 @@ app.on('window-all-closed', () => {
                 Backup em Nuvem (Google Drive)
               </h2>
               <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                Envie snapshots completos do SQLite para o Google Drive e restaure quando precisar.
+                Envie snapshots completos do Cloud Firestore para seu Google Drive e restaure com verificação SHA-256.
               </p>
             </div>
             <div className="flex items-center gap-2 shrink-0">
@@ -558,7 +536,7 @@ app.on('window-all-closed', () => {
               )}
               <button
                 type="button"
-                disabled={!googleToken}
+                disabled={!googleToken || !workspace.meta}
                 onClick={() => setConfirmUploadDrive(true)}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap"
               >
@@ -570,7 +548,7 @@ app.on('window-all-closed', () => {
 
           {!googleToken ? (
             <p className="text-xs text-slate-500 dark:text-slate-400 py-4">
-              Entre com sua conta Google no topo desta tela para salvar e listar seus backups no Google Drive.
+              Clique em <strong>Conectar Sheets &amp; Drive</strong> no topo desta tela para salvar e listar seus backups no Google Drive.
             </p>
           ) : driveBackups.length === 0 ? (
             <p className="text-xs text-slate-500 dark:text-slate-400 py-4">
@@ -608,30 +586,35 @@ app.on('window-all-closed', () => {
         <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">
           <div>
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              Banco SQLite Portátil e Executável Offline (.exe)
+              Snapshot Portátil (.json) &amp; Cache Offline PWA
             </h2>
             <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-              Exporte o arquivo binário .sqlite para seu notebook ou empacote o aplicativo como .exe offline com Electron.
+              Exporte uma cópia completa local dos dados ou restaure um snapshot salvo no seu computador. O cache IndexedDB mantém o aplicativo funcional offline.
             </p>
           </div>
 
           <div className="flex flex-wrap gap-3">
             <button
               type="button"
-              onClick={() => void handleDownloadSqliteBinary()}
-              className="inline-flex items-center gap-2 rounded-lg bg-slate-900 dark:bg-slate-100 px-4 py-2 text-xs font-medium text-white dark:text-slate-900 hover:opacity-90 whitespace-nowrap"
+              disabled={!workspace.meta}
+              onClick={() => void handleDownloadJsonSnapshot()}
+              className="inline-flex items-center gap-2 rounded-lg bg-slate-900 dark:bg-slate-100 px-4 py-2 text-xs font-medium text-white dark:text-slate-900 hover:opacity-90 disabled:opacity-50 whitespace-nowrap"
             >
               <Database className="w-4 h-4" />
-              Baixar Banco .sqlite
+              Baixar Snapshot (.json)
             </button>
-            <button
-              type="button"
-              onClick={handleDownloadElectronKit}
-              className="inline-flex items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
-            >
-              <Laptop className="w-4 h-4" />
-              Baixar Wrapper Desktop (.exe)
-            </button>
+            {user.role === 'admin' && (
+              <label className="inline-flex items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap">
+                <Upload className="w-4 h-4" />
+                Restaurar Snapshot Local
+                <input
+                  type="file"
+                  accept=".json"
+                  onChange={(e) => void handlePickLocalJsonRestore(e)}
+                  className="hidden"
+                />
+              </label>
+            )}
           </div>
 
           <div className="pt-4 border-t border-slate-200 dark:border-slate-800">
@@ -639,10 +622,10 @@ app.on('window-all-closed', () => {
               Histórico de Backups Registrados ({history.length})
             </h3>
             {history.length === 0 ? (
-              <p className="text-xs text-slate-500">Nenhum backup gerado nesta sessão ainda.</p>
+              <p className="text-xs text-slate-500">Nenhum backup gerado ainda.</p>
             ) : (
               <div className="space-y-2 max-h-40 overflow-y-auto">
-                {history.slice(0, 6).map((h) => (
+                {history.slice(0, 8).map((h) => (
                   <div
                     key={h.id}
                     className="flex items-center justify-between text-xs py-1.5 border-b border-slate-100 dark:border-slate-800/70 last:border-0"
@@ -670,11 +653,11 @@ app.on('window-all-closed', () => {
       {/* Mandatory Explicit Confirmation Dialogs */}
       <ConfirmDialog
         open={confirmImportOpen}
-        title="Confirmar importação no banco SQLite?"
+        title="Confirmar importação no Cloud Firestore?"
         description={
           replaceExisting
-            ? 'Os registros atuais de ingredientes, cotações e alertas serão substituídos integralmente dentro de uma transação ACID.'
-            : 'Os ingredientes e cotações identificados serão inseridos ou atualizados dentro de uma transação ACID.'
+            ? 'Os registros atuais de ingredientes serão substituídos integralmente em lotes atômicos no Cloud Firestore.'
+            : 'Os ingredientes e cotações identificados serão inseridos ou atualizados no Cloud Firestore com auditoria.'
         }
         details={[
           `Origem: ${previewImport?.sourceLabel || ''}`,
@@ -684,14 +667,14 @@ app.on('window-all-closed', () => {
         confirmLabel="Confirmar importação"
         danger={replaceExisting}
         loading={importing}
-        onConfirm={() => void executeAcidImport()}
+        onConfirm={() => void executeFirestoreImport()}
         onCancel={() => setConfirmImportOpen(false)}
       />
 
       <ConfirmDialog
         open={confirmUploadDrive}
         title="Criar backup no Google Drive?"
-        description="Um arquivo JSON com o snapshot completo das tabelas SQLite será salvo no seu Google Drive com verificação SHA-256."
+        description="Um arquivo JSON com o snapshot completo das coleções do Cloud Firestore será salvo no seu Google Drive com verificação SHA-256."
         confirmLabel="Salvar no Google Drive"
         loading={uploadingDrive}
         onConfirm={() => void handleUploadDriveBackup()}
@@ -701,12 +684,23 @@ app.on('window-all-closed', () => {
       <ConfirmDialog
         open={Boolean(restoreTarget)}
         title="Restaurar banco de dados do Google Drive?"
-        description={`O backup "${restoreTarget?.name || ''}" substituirá todas as categorias, ingredientes, cotações e receitas atuais do SQLite em uma transação ACID.`}
+        description={`O backup "${restoreTarget?.name || ''}" substituirá todas as categorias, ingredientes, cotações e receitas atuais no Cloud Firestore.`}
         confirmLabel="Restaurar agora"
         danger
         loading={restoring}
         onConfirm={() => void handleRestoreFromDrive()}
         onCancel={() => setRestoreTarget(null)}
+      />
+
+      <ConfirmDialog
+        open={Boolean(localRestorePayload)}
+        title="Restaurar snapshot local no Cloud Firestore?"
+        description={`O arquivo "${localRestorePayload?.filename || ''}" substituirá categorias, ingredientes, receitas e produtos atuais no banco de dados.`}
+        confirmLabel="Restaurar snapshot"
+        danger
+        loading={restoring}
+        onConfirm={() => void handleRestoreFromLocalJson()}
+        onCancel={() => setLocalRestorePayload(null)}
       />
     </div>
   );

@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import { onAuthStateChanged } from 'firebase/auth';
 import {
   BarChart3,
   Table2,
@@ -11,7 +12,7 @@ import {
   Bell,
   Cloud,
   Database,
-  Activity,
+  Globe,
   Shield,
   Moon,
   Sun,
@@ -19,8 +20,21 @@ import {
   X,
   Plus,
   LogOut,
+  Clock,
 } from 'lucide-react';
-import { apiFetch, formatCurrencyBRL, setAuthToken } from './lib/api';
+import { auth, BOOTSTRAPPED_ADMIN_EMAIL } from './lib/firebase';
+import { signOutFirebase } from './lib/googleWorkspace';
+import {
+  ensureUserProfileAndSeed,
+  subscribeWorkspaceData,
+  upsertMonthlyQuotationFs,
+} from './lib/firestoreStore';
+import {
+  computeDashboardPayload,
+  computeIngredientMatrix,
+  computeRecipesAndProducts,
+} from './lib/analytics';
+import { formatCurrencyBRL } from './lib/api';
 import { exportComparativePdf, exportFinancialExcel } from './lib/exporters';
 import { OverviewView } from './views/OverviewView';
 import { SpreadsheetView } from './views/SpreadsheetView';
@@ -33,46 +47,48 @@ import { AccessMfaView } from './views/AccessMfaView';
 import { LoginScreen } from './components/LoginScreen';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
-import type {
-  ActiveTab,
-  AuthUser,
-  DashboardPayload,
-  IngredientMatrixRow,
-  ProductDetail,
-  RecipeDetail,
-} from './types';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import type { ActiveTab, AuthUser, WorkspaceCollections } from './types';
 
-const NAV_ITEMS: Array<{ id: ActiveTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+const NAV_ITEMS: Array<{
+  id: ActiveTab;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+}> = [
   { id: 'overview', label: 'Visão Geral', icon: BarChart3 },
   { id: 'spreadsheet', label: 'Planilha de Custos', icon: Table2 },
   { id: 'recipes', label: 'Receitas e CMV', icon: ChefHat },
-  { id: 'alerts', label: 'Alertas e Mensageria', icon: Bell },
+  { id: 'alerts', label: 'Alertas e Margens', icon: Bell },
   { id: 'sync', label: 'Sheets & Backup', icon: Cloud },
-  { id: 'database', label: 'SQLite & Auditoria', icon: Database },
-  { id: 'infra', label: 'Infraestrutura & Cloud', icon: Activity },
-  { id: 'access', label: 'Acessos e MFA', icon: Shield },
+  { id: 'database', label: 'Firestore & Auditoria', icon: Database },
+  { id: 'infra', label: 'Deploy & Hosting', icon: Globe },
+  { id: 'access', label: 'Acessos e Equipe', icon: Shield },
 ];
 
-export default function App() {
+const EMPTY_WORKSPACE: WorkspaceCollections = {
+  meta: null,
+  categories: [],
+  ingredients: [],
+  recipes: [],
+  products: [],
+  alerts: [],
+  transactions: [],
+  auditLogs: [],
+  backupHistory: [],
+  users: [],
+};
+
+function CustoBaseApp() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('overview');
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [dark, setDark] = useState(false);
 
-  // Auth state
+  // Firebase Auth & Firestore Workspace State
+  const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<AuthUser | null>(null);
-  const [showLoginModal, setShowLoginModal] = useState(false);
-
-  // Core data state
-  const [dashboard, setDashboard] = useState<DashboardPayload | null>(null);
-  const [loadingDash, setLoadingDash] = useState(true);
-  const [matrixCache, setMatrixCache] = useState<{ months: string[]; rows: IngredientMatrixRow[] }>({
-    months: [],
-    rows: [],
-  });
-  const [recipesCache, setRecipesCache] = useState<{
-    recipes: RecipeDetail[];
-    products: ProductDetail[];
-  }>({ recipes: [], products: [] });
+  const [seeding, setSeeding] = useState(false);
+  const [workspace, setWorkspace] = useState<WorkspaceCollections>(EMPTY_WORKSPACE);
+  const [snapshotsLoaded, setSnapshotsLoaded] = useState(false);
 
   // Quick Quotation Modal
   const [quoteModalOpen, setQuoteModalOpen] = useState(false);
@@ -93,100 +109,148 @@ export default function App() {
 
   useEffect(() => {
     if (!toast) return;
-    const t = setTimeout(() => setToast(null), 5000);
+    const t = setTimeout(() => setToast(null), 5500);
     return () => clearTimeout(t);
   }, [toast]);
 
-  // Sync dark mode class on <html>
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
   }, [dark]);
 
-  const loadCoreData = useCallback(async () => {
-    try {
-      const [dash, ing, rec] = await Promise.all([
-        apiFetch<DashboardPayload>('/api/dashboard'),
-        apiFetch<{ months: string[]; rows: IngredientMatrixRow[] }>('/api/ingredients'),
-        apiFetch<{ recipes: RecipeDetail[]; products: ProductDetail[] }>('/api/recipes'),
-      ]);
-      setDashboard(dash);
-      setMatrixCache({ months: ing.months, rows: ing.rows });
-      setRecipesCache(rec);
-      if (ing.rows.length > 0 && !quoteForm.ingredientId) {
-        setQuoteForm((prev) => ({ ...prev, ingredientId: String(ing.rows[0].id) }));
-      }
-    } catch (err) {
-      notify((err as Error).message, 'error');
-    } finally {
-      setLoadingDash(false);
-    }
-  }, [notify]);
-
-  // Bootstrap initial local JWT session so workspace is immediately usable
+  // Listen to Firebase Auth state & initialize Firestore user/seed + real-time listeners
   useEffect(() => {
+    let unsubFirestore: (() => void) | null = null;
     let cancelled = false;
-    async function init() {
-      try {
-        const res = await apiFetch<{ token: string; user: AuthUser }>('/api/auth/bootstrap-session', {
-          method: 'POST',
-        });
-        if (!cancelled) {
-          setAuthToken(res.token);
-          setUser(res.user);
-        }
-      } catch {
-        // Offline fallback user display
-        if (!cancelled) {
-          setUser({
-            id: 1,
-            name: 'Tiago Rodrigues',
-            email: 'admin@custobase.local',
-            role: 'admin',
-            mfaEnabled: false,
-          });
-        }
+
+    const unsubAuth = onAuthStateChanged(auth, async (fbUser) => {
+      if (unsubFirestore) {
+        unsubFirestore();
+        unsubFirestore = null;
       }
+
+      if (!fbUser) {
+        if (!cancelled) {
+          setUser(null);
+          setWorkspace(EMPTY_WORKSPACE);
+          setSnapshotsLoaded(false);
+          setAuthReady(true);
+        }
+        return;
+      }
+
       if (!cancelled) {
-        await loadCoreData();
+        setSeeding(true);
       }
-    }
-    void init();
+
+      try {
+        const { profile, meta, justSeeded } = await ensureUserProfileAndSeed(fbUser);
+        if (cancelled) return;
+
+        setUser(profile);
+        setWorkspace((prev) => ({ ...prev, meta }));
+        setAuthReady(true);
+        setSeeding(false);
+
+        if (justSeeded) {
+          notify(
+            'Base oficial inicializada no Cloud Firestore: 10 categorias e 114 ingredientes carregados.',
+            'info',
+          );
+        }
+
+        if (profile.active) {
+          unsubFirestore = subscribeWorkspaceData(
+            profile,
+            (partial) => {
+              if (!cancelled) {
+                setWorkspace((prev) => ({ ...prev, ...partial }));
+                setSnapshotsLoaded(true);
+              }
+            },
+            (err) => {
+              if (!cancelled) {
+                notify(`Sincronização Firestore: ${err.message}`, 'error');
+              }
+            },
+          );
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setSeeding(false);
+          setAuthReady(true);
+          notify((err as Error).message, 'error');
+        }
+      }
+    });
+
     return () => {
       cancelled = true;
+      unsubAuth();
+      if (unsubFirestore) unsubFirestore();
     };
-  }, [loadCoreData]);
+  }, [notify]);
+
+  // Derived analytics (instant reactive recalculation from live Firestore snapshots)
+  const matrixFull = useMemo(
+    () => computeIngredientMatrix(workspace.ingredients),
+    [workspace.ingredients],
+  );
+
+  const recipesComputed = useMemo(
+    () =>
+      computeRecipesAndProducts(
+        workspace.recipes,
+        workspace.products,
+        workspace.ingredients,
+      ),
+    [workspace.recipes, workspace.products, workspace.ingredients],
+  );
+
+  const dashboard = useMemo(() => {
+    if (!snapshotsLoaded && workspace.ingredients.length === 0) return null;
+    return computeDashboardPayload({
+      categories: workspace.categories,
+      ingredients: workspace.ingredients,
+      recipes: workspace.recipes,
+      products: workspace.products,
+      alerts: workspace.alerts,
+    });
+  }, [workspace, snapshotsLoaded]);
+
+  useEffect(() => {
+    if (matrixFull.rows.length > 0 && !quoteForm.ingredientId) {
+      setQuoteForm((prev) => ({ ...prev, ingredientId: matrixFull.rows[0].id }));
+    }
+  }, [matrixFull.rows, quoteForm.ingredientId]);
 
   const handleSaveQuickQuote = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!user || !workspace.meta) return;
+    const ingDoc = workspace.ingredients.find((i) => i.id === quoteForm.ingredientId);
     const numeric = Number(quoteForm.unitPrice.replace(',', '.'));
-    if (!quoteForm.ingredientId || !(numeric > 0)) {
+    if (!ingDoc || !(numeric > 0)) {
       notify('Selecione o ingrediente e informe um preço positivo.', 'error');
       return;
     }
     setSavingQuote(true);
     try {
-      const resp = await apiFetch<{ alertTriggered: boolean; variationPct: number | null }>(
-        '/api/quotations',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            ingredientId: Number(quoteForm.ingredientId),
-            yearMonth: quoteForm.yearMonth,
-            unitPrice: numeric,
-            notes: quoteForm.notes,
-          }),
-        },
-      );
+      const resp = await upsertMonthlyQuotationFs({
+        user,
+        meta: workspace.meta,
+        ingredient: ingDoc,
+        yearMonth: quoteForm.yearMonth,
+        unitPrice: numeric,
+        notes: quoteForm.notes,
+      });
       setQuoteModalOpen(false);
       setQuoteForm((prev) => ({ ...prev, unitPrice: '', notes: '' }));
-      await loadCoreData();
       if (resp.alertTriggered && resp.variationPct !== null) {
         notify(
           `Cotação registrada! Alerta automático disparado (+${resp.variationPct.toFixed(2)}% acima da margem).`,
           'warn',
         );
       } else {
-        notify('Cotação mensal salva no SQLite em transação ACID.', 'info');
+        notify('Cotação mensal sincronizada no Cloud Firestore.', 'info');
       }
     } catch (err) {
       notify((err as Error).message, 'error');
@@ -195,32 +259,77 @@ export default function App() {
     }
   };
 
-  if (showLoginModal || !user) {
-    if (!user && loadingDash) {
-      return (
-        <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 text-sm text-slate-500">
-          Inicializando banco SQLite local...
-        </div>
-      );
-    }
+  const handleSignOut = async () => {
+    await signOutFirebase();
+    notify('Sessão encerrada com segurança.', 'info');
+  };
+
+  if (!authReady || seeding) {
     return (
-      <LoginScreen
-        onSuccess={(token, loggedUser) => {
-          setAuthToken(token);
-          setUser(loggedUser);
-          setShowLoginModal(false);
-          notify(
-            `Sessão iniciada como ${loggedUser.name} (${loggedUser.role === 'admin' ? 'Administrador' : 'Funcionário'}).`,
-            'info',
-          );
-          void loadCoreData();
-        }}
-        onCancel={user ? () => setShowLoginModal(false) : undefined}
-      />
+      <div className="min-h-screen flex flex-col items-center justify-center bg-slate-50 dark:bg-slate-950 p-6 text-center gap-2">
+        <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+          {seeding ? 'Sincronizando base oficial no Cloud Firestore...' : 'Verificando sessão Firebase...'}
+        </div>
+        <div className="text-xs text-slate-500">
+          {seeding
+            ? 'Preparando categorias, 114 ingredientes oficiais e histórico de 12 meses.'
+            : 'Conectando ao cache offline e autenticação Google.'}
+        </div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <LoginScreen />;
+  }
+
+  if (!user.active) {
+    return (
+      <LoginScreen blockedMessage="Sua conta está temporariamente desativada. Entre em contato com o Administrador." />
+    );
+  }
+
+  // Pending workspace invitation screen for new non-admin Google accounts
+  const isWaitingForAdmin =
+    snapshotsLoaded &&
+    !workspace.meta &&
+    user.role !== 'admin' &&
+    workspace.categories.length === 0;
+
+  if (isWaitingForAdmin) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950 p-6">
+        <div className="w-full max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 space-y-5">
+          <div className="flex items-start gap-3">
+            <Clock className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            <div>
+              <h1 className="text-lg font-bold text-slate-900 dark:text-slate-100">
+                Aguardando Liberação do Administrador
+              </h1>
+              <p className="mt-1.5 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                Sua conta Google foi registrada com perfil <strong>Funcionário</strong>. Peça ao Administrador ({BOOTSTRAPPED_ADMIN_EMAIL}) para clicar em <strong>Liberar Acesso</strong> na aba <em>Acessos e Equipe</em>.
+              </p>
+            </div>
+          </div>
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 text-xs font-mono text-slate-600 dark:text-slate-300 space-y-1">
+            <div>E-mail: {user.email}</div>
+            <div className="truncate">UID: {user.uid}</div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleSignOut()}
+            className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            Sair e usar outra conta Google
+          </button>
+        </div>
+      </div>
     );
   }
 
   const currentNav = NAV_ITEMS.find((n) => n.id === activeTab) || NAV_ITEMS[0];
+  const loadingData = !snapshotsLoaded && workspace.ingredients.length === 0;
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex">
@@ -301,8 +410,7 @@ export default function App() {
                 {user.name}
               </div>
               <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                {user.role === 'admin' ? 'Administrador' : 'Funcionário'} ·{' '}
-                {user.mfaEnabled ? 'MFA Ativo' : 'JWT'}
+                {user.role === 'admin' ? 'Administrador' : 'Funcionário'} · Google Auth
               </div>
             </div>
             <div className="flex items-center gap-1 shrink-0">
@@ -316,9 +424,9 @@ export default function App() {
               </button>
               <button
                 type="button"
-                onClick={() => setShowLoginModal(true)}
-                aria-label="Trocar perfil ou sair"
-                title="Trocar perfil / Login & MFA"
+                onClick={() => void handleSignOut()}
+                aria-label="Sair da conta Google"
+                title="Sair da conta Google"
                 className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100"
               >
                 <LogOut className="w-4 h-4" />
@@ -330,7 +438,6 @@ export default function App() {
 
       {/* Main Content Area */}
       <div className="flex-1 min-w-0 flex flex-col">
-        {/* Clean Contextual Top Bar */}
         <header className="h-16 px-6 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-6 shrink-0 sticky top-0 z-20">
           <div className="flex items-center gap-3 min-w-0">
             <button
@@ -353,8 +460,9 @@ export default function App() {
           <div className="flex items-center gap-3 shrink-0">
             <button
               type="button"
+              disabled={!workspace.meta || matrixFull.rows.length === 0}
               onClick={() => setQuoteModalOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-800 whitespace-nowrap shrink-0 transition-colors"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap shrink-0 transition-colors"
             >
               <Plus className="w-4 h-4" />
               Nova Cotação
@@ -362,7 +470,6 @@ export default function App() {
           </div>
         </header>
 
-        {/* Active Toast Banner */}
         {toast && (
           <div
             role="status"
@@ -386,29 +493,28 @@ export default function App() {
           </div>
         )}
 
-        {/* Main Viewport */}
         <main className="flex-1 p-6 lg:p-8 max-w-[1440px] w-full mx-auto">
           {activeTab === 'overview' && (
             <OverviewView
               dashboard={dashboard}
-              loading={loadingDash}
+              loading={loadingData}
               onNavigate={setActiveTab}
               onExportPdf={() =>
                 exportComparativePdf({
-                  months: matrixCache.months,
-                  rows: matrixCache.rows,
+                  months: matrixFull.months,
+                  rows: matrixFull.rows,
                   dashboard,
-                  products: recipesCache.products,
+                  products: recipesComputed.products,
                   alerts: dashboard?.alerts,
                 })
               }
               onExportExcel={() =>
                 exportFinancialExcel({
-                  months: matrixCache.months,
-                  rows: matrixCache.rows,
+                  months: matrixFull.months,
+                  rows: matrixFull.rows,
                   dashboard,
-                  recipes: recipesCache.recipes,
-                  products: recipesCache.products,
+                  recipes: recipesComputed.recipes,
+                  products: recipesComputed.products,
                   alerts: dashboard?.alerts,
                 })
               }
@@ -418,13 +524,16 @@ export default function App() {
           {activeTab === 'spreadsheet' && (
             <SpreadsheetView
               user={user}
-              onDataMutated={() => void loadCoreData()}
+              meta={workspace.meta}
+              categories={workspace.categories}
+              ingredients={workspace.ingredients}
+              loading={loadingData}
               onExportPdf={(months, rows) =>
                 exportComparativePdf({
                   months,
                   rows,
                   dashboard,
-                  products: recipesCache.products,
+                  products: recipesComputed.products,
                 })
               }
               onExportExcel={(months, rows) =>
@@ -432,8 +541,8 @@ export default function App() {
                   months,
                   rows,
                   dashboard,
-                  recipes: recipesCache.recipes,
-                  products: recipesCache.products,
+                  recipes: recipesComputed.recipes,
+                  products: recipesComputed.products,
                   alerts: dashboard?.alerts,
                 })
               }
@@ -442,26 +551,46 @@ export default function App() {
           )}
 
           {activeTab === 'recipes' && (
-            <RecipesCmvView onDataMutated={() => void loadCoreData()} onNotify={notify} />
+            <RecipesCmvView
+              user={user}
+              meta={workspace.meta}
+              recipes={recipesComputed.recipes}
+              products={recipesComputed.products}
+              loading={loadingData}
+              onNotify={notify}
+            />
           )}
 
           {activeTab === 'alerts' && (
-            <AlertsView user={user} onDataMutated={() => void loadCoreData()} onNotify={notify} />
+            <AlertsView
+              user={user}
+              meta={workspace.meta}
+              alerts={workspace.alerts}
+              categories={workspace.categories}
+              ingredients={workspace.ingredients}
+              loading={loadingData}
+              onNotify={notify}
+            />
           )}
 
           {activeTab === 'sync' && (
-            <SyncBackupView user={user} onDataMutated={() => void loadCoreData()} onNotify={notify} />
+            <SyncBackupView user={user} workspace={workspace} onNotify={notify} />
           )}
 
-          {activeTab === 'database' && <DatabaseAuditView user={user} onNotify={notify} />}
+          {activeTab === 'database' && (
+            <DatabaseAuditView user={user} workspace={workspace} onNotify={notify} />
+          )}
 
-          {activeTab === 'infra' && <InfraCloudView onNotify={notify} />}
+          {activeTab === 'infra' && (
+            <InfraCloudView workspace={workspace} onNotify={notify} />
+          )}
 
           {activeTab === 'access' && (
             <AccessMfaView
               user={user}
-              onUserUpdated={setUser}
-              onOpenLoginScreen={() => setShowLoginModal(true)}
+              meta={workspace.meta}
+              users={workspace.users}
+              onSignOut={() => void handleSignOut()}
               onNotify={notify}
             />
           )}
@@ -499,7 +628,7 @@ export default function App() {
                   onChange={(e) => setQuoteForm({ ...quoteForm, ingredientId: e.target.value })}
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-slate-100"
                 >
-                  {matrixCache.rows.map((r) => (
+                  {matrixFull.rows.map((r) => (
                     <option key={r.id} value={r.id}>
                       {r.name} ({r.category_name} · {r.unit}) — Atual:{' '}
                       {r.currentPrice !== null ? formatCurrencyBRL(r.currentPrice) : 'Sem cotação'}
@@ -517,7 +646,7 @@ export default function App() {
                     onChange={(e) => setQuoteForm({ ...quoteForm, yearMonth: e.target.value })}
                     className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm font-mono text-slate-900 dark:text-slate-100"
                   >
-                    {(matrixCache.months.length > 0 ? matrixCache.months : ['2026-11']).map((m) => (
+                    {(matrixFull.months.length > 0 ? matrixFull.months : ['2026-11']).map((m) => (
                       <option key={m} value={m}>
                         {m}
                       </option>
@@ -575,5 +704,13 @@ export default function App() {
 
       <OfflineIndicator />
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <CustoBaseApp />
+    </ErrorBoundary>
   );
 }

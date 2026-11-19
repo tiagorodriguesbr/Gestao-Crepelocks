@@ -1,12 +1,10 @@
-import { initializeApp, getApps } from 'firebase/app';
 import {
-  getAuth,
   signInWithPopup,
+  signOut,
   GoogleAuthProvider,
-  onAuthStateChanged,
   type User,
 } from 'firebase/auth';
-import firebaseConfig from '../../firebase-applet-config.json';
+import { auth } from './firebase';
 
 export const SCOPES = [
   'https://www.googleapis.com/auth/spreadsheets.readonly',
@@ -16,58 +14,81 @@ export const SCOPES = [
 export const DEFAULT_SPREADSHEET_ID = '14hxGIsm7Mj7F8FvMggZvYA6qjBLOpNV0v_mR012Y3CE';
 export const DEFAULT_SPREADSHEET_GID = 202483147;
 
-const app = getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
-const auth = getAuth(app);
-
-const provider = new GoogleAuthProvider();
-for (const scope of SCOPES) {
-  provider.addScope(scope);
-}
-
-let isSigningIn = false;
 // Strictly in-memory OAuth access token cache (never localStorage/sessionStorage)
 let cachedAccessToken: string | null = null;
+const tokenListeners = new Set<(token: string | null) => void>();
 
-export const initGoogleAuth = (
-  onAuthSuccess?: (user: User, token: string) => void,
-  onAuthFailure?: () => void,
-) => {
-  return onAuthStateChanged(auth, (user: User | null) => {
-    if (user) {
-      if (cachedAccessToken) {
-        onAuthSuccess?.(user, cachedAccessToken);
-      } else if (!isSigningIn) {
-        cachedAccessToken = null;
-        onAuthFailure?.();
-      }
-    } else {
-      cachedAccessToken = null;
-      onAuthFailure?.();
-    }
-  });
-};
+function setInMemoryToken(token: string | null): void {
+  cachedAccessToken = token;
+  tokenListeners.forEach((cb) => cb(token));
+}
 
-export const googleSignIn = async (): Promise<{ user: User; accessToken: string } | null> => {
-  try {
-    isSigningIn = true;
-    const result = await signInWithPopup(auth, provider);
-    const credential = GoogleAuthProvider.credentialFromResult(result);
-    if (!credential?.accessToken) {
-      throw new Error('Não foi possível obter a credencial de acesso do Google.');
+export function subscribeWorkspaceToken(cb: (token: string | null) => void): () => void {
+  tokenListeners.add(cb);
+  cb(cachedAccessToken);
+  return () => {
+    tokenListeners.delete(cb);
+  };
+}
+
+export function getGoogleAccessToken(): string | null {
+  return cachedAccessToken;
+}
+
+/**
+ * Standard Google Sign-In for Firebase Authentication (CustoBase app login).
+ */
+export async function signInWithGoogle(includeWorkspaceScopes = false): Promise<{
+  user: User;
+  accessToken: string | null;
+}> {
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account' });
+  if (includeWorkspaceScopes) {
+    for (const scope of SCOPES) {
+      provider.addScope(scope);
     }
-    cachedAccessToken = credential.accessToken;
-    return { user: result.user, accessToken: cachedAccessToken };
-  } finally {
-    isSigningIn = false;
   }
-};
+  const result = await signInWithPopup(auth, provider);
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  const token = includeWorkspaceScopes ? credential?.accessToken ?? null : null;
+  if (token) {
+    setInMemoryToken(token);
+  }
+  return { user: result.user, accessToken: token };
+}
 
-export const getGoogleAccessToken = (): string | null => cachedAccessToken;
+/**
+ * Grants Google Sheets + Google Drive OAuth scopes (in-memory token only).
+ */
+export async function connectGoogleWorkspace(): Promise<{
+  user: User;
+  accessToken: string;
+}> {
+  const provider = new GoogleAuthProvider();
+  for (const scope of SCOPES) {
+    provider.addScope(scope);
+  }
+  if (auth.currentUser?.email) {
+    provider.setCustomParameters({ login_hint: auth.currentUser.email });
+  }
+  const result = await signInWithPopup(auth, provider);
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  if (!credential?.accessToken) {
+    throw new Error('Não foi possível obter a credencial de acesso do Google Workspace.');
+  }
+  setInMemoryToken(credential.accessToken);
+  return { user: result.user, accessToken: credential.accessToken };
+}
 
-export const googleSignOut = async (): Promise<void> => {
-  await auth.signOut();
-  cachedAccessToken = null;
-};
+export function disconnectGoogleWorkspace(): void {
+  setInMemoryToken(null);
+}
+
+export async function signOutFirebase(): Promise<void> {
+  setInMemoryToken(null);
+  await signOut(auth);
+}
 
 export function extractSpreadsheetInfo(input: string): { spreadsheetId: string; gid: number | null } {
   const idMatch = input.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
@@ -157,7 +178,6 @@ function parseBrazilianNumber(raw: unknown): number {
     .replace(/\s+/g, '')
     .replace(/%/g, '');
   if (!cleaned) return 0;
-  // Handle 1.234,56 vs 1234.56
   if (cleaned.includes(',') && cleaned.includes('.')) {
     return Number(cleaned.replace(/\./g, '').replace(',', '.')) || 0;
   }
@@ -184,13 +204,13 @@ const MONTH_MAP: Record<string, string> = {
 
 function detectYearMonth(header: string): string | null {
   const h = header.trim().toLowerCase();
-  const iso = h.match(/(202[56])[-/](\d{1,2})/);
+  const iso = h.match(/(202[5-9])[-/](\d{1,2})/);
   if (iso) return `${iso[1]}-${iso[2].padStart(2, '0')}`;
-  const br = h.match(/(\d{1,2})[-/](202[56])/);
+  const br = h.match(/(\d{1,2})[-/](202[5-9])/);
   if (br) return `${br[2]}-${br[1].padStart(2, '0')}`;
   for (const [key, mm] of Object.entries(MONTH_MAP)) {
     if (h.startsWith(key)) {
-      const yrMatch = h.match(/20?(2[56])/);
+      const yrMatch = h.match(/20?(2[5-9])/);
       const yr = yrMatch ? `20${yrMatch[1]}` : mm === '12' ? '2025' : '2026';
       return `${yr}-${mm}`;
     }
@@ -206,7 +226,6 @@ export function parseGridToDomain(
     return { ingredients: [], products: [], detectedColumns: [] };
   }
 
-  // Locate header row (first row with >= 2 non-empty cells containing recognizable words)
   let headerIdx = 0;
   for (let i = 0; i < Math.min(rows.length, 10); i++) {
     const joined = rows[i].map((c) => String(c || '').toLowerCase()).join(' ');
@@ -240,12 +259,30 @@ export function parseGridToDomain(
   const effectiveNameCol = nameCol >= 0 ? nameCol : 0;
   const ingredients: ParsedImportIngredient[] = [];
   const products: ParsedImportProduct[] = [];
+  let currentSectionCategory = 'Ingredientes Oficiais';
+
+  // Check if row above header is a category banner (e.g., "Proteínas")
+  if (headerIdx > 0) {
+    const above = String(rows[headerIdx - 1]?.[effectiveNameCol] ?? '').trim();
+    if (above.length >= 3 && !/custo|ingrediente/i.test(above)) {
+      currentSectionCategory = above;
+    }
+  }
 
   for (let r = headerIdx + 1; r < rows.length; r++) {
     const row = rows[r];
     if (!row || row.length === 0) continue;
     const rawName = String(row[effectiveNameCol] ?? '').trim();
-    if (!rawName || rawName.length < 2 || /^total\b/i.test(rawName)) continue;
+    if (!rawName || rawName.length < 2) continue;
+
+    // Detect repeated sub-headers or section titles (e.g., "Queijos" followed by "Ingredientes | Custo base")
+    if (/^ingredientes?$/i.test(rawName)) continue;
+    const nonEmptyCells = row.filter((c) => String(c ?? '').trim() !== '');
+    if (nonEmptyCells.length === 1 && parseBrazilianNumber(rawName) === 0 && !/^total\b/i.test(rawName)) {
+      currentSectionCategory = rawName.slice(0, 100);
+      continue;
+    }
+    if (/^total\b/i.test(rawName) && !/kit b[áa]sico/i.test(rawName)) continue;
 
     const prices: Record<string, number> = {};
     for (const mc of monthCols) {
@@ -258,7 +295,6 @@ export function parseGridToDomain(
       if (singleVal > 0) prices[defaultYearMonth] = singleVal;
     }
 
-    // Fallback: inspect first positive numeric column
     if (Object.keys(prices).length === 0) {
       for (let c = 0; c < row.length; c++) {
         if (c === effectiveNameCol || c === skuCol || c === packCol) continue;
@@ -274,8 +310,8 @@ export function parseGridToDomain(
       const sp = parseBrazilianNumber(row[sellPriceCol]);
       if (sp > 0) {
         products.push({
-          sku: skuCol >= 0 ? String(row[skuCol] || '').trim() : undefined,
-          name: rawName,
+          sku: skuCol >= 0 ? String(row[skuCol] || '').trim().slice(0, 40) : undefined,
+          name: rawName.slice(0, 160),
           sellingPrice: sp,
           packagingCost: 0,
           targetMarginPct: 55,
@@ -285,11 +321,17 @@ export function parseGridToDomain(
 
     if (Object.keys(prices).length > 0) {
       ingredients.push({
-        sku: skuCol >= 0 ? String(row[skuCol] || '').trim() : undefined,
-        name: rawName,
-        category: catCol >= 0 && row[catCol] ? String(row[catCol]).trim() : 'Ingredientes Oficiais',
-        unit: unitCol >= 0 && row[unitCol] ? String(row[unitCol]).trim() : 'kg',
-        supplier: supplierCol >= 0 && row[supplierCol] ? String(row[supplierCol]).trim() : 'Planilha Oficial',
+        sku: skuCol >= 0 ? String(row[skuCol] || '').trim().slice(0, 40) : undefined,
+        name: rawName.slice(0, 140),
+        category:
+          catCol >= 0 && row[catCol]
+            ? String(row[catCol]).trim().slice(0, 100)
+            : currentSectionCategory,
+        unit: unitCol >= 0 && row[unitCol] ? String(row[unitCol]).trim().slice(0, 20) : 'kg',
+        supplier:
+          supplierCol >= 0 && row[supplierCol]
+            ? String(row[supplierCol]).trim().slice(0, 140)
+            : 'Planilha Oficial',
         packageSize: packCol >= 0 ? parseBrazilianNumber(row[packCol]) || 1 : 1,
         alertThresholdPct: 5,
         prices,
@@ -316,7 +358,7 @@ export async function uploadBackupToDrive(
   const metadata = {
     name: filename,
     mimeType: 'application/json',
-    description: 'Backup CustoBase SQLite Snapshot',
+    description: 'Backup CustoBase Cloud Firestore Snapshot',
   };
   const boundary = 'custobase_drive_boundary_2026';
   const multipartBody =

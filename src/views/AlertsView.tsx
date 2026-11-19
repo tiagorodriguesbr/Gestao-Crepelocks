@@ -1,126 +1,100 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import { Bell, Send, Trash2, CheckCircle2, AlertTriangle, Plus } from 'lucide-react';
-import { apiFetch, formatCurrencyBRL, formatPercentSigned } from '../lib/api';
-import type { AuthUser, CategoryRow, PriceAlertRow, WebhookConfigRow } from '../types';
+import React, { useState, useEffect } from 'react';
+import { Bell, BellRing, CheckCircle2, AlertTriangle, ShieldAlert } from 'lucide-react';
+import { formatCurrencyBRL, formatPercentSigned } from '../lib/api';
+import { updateAlertStatusFs, updateCategoryThresholdFs } from '../lib/firestoreStore';
+import type {
+  AuthUser,
+  CategoryRow,
+  FsIngredientDoc,
+  FsWorkspaceMeta,
+  PriceAlertRow,
+} from '../types';
 
 interface AlertsViewProps {
   user: AuthUser;
-  onDataMutated: () => void;
+  meta: FsWorkspaceMeta | null;
+  alerts: PriceAlertRow[];
+  categories: CategoryRow[];
+  ingredients: FsIngredientDoc[];
+  loading: boolean;
   onNotify: (msg: string, tone?: 'info' | 'warn' | 'error') => void;
 }
 
-export const AlertsView: React.FC<AlertsViewProps> = ({ user, onDataMutated, onNotify }) => {
-  const [alerts, setAlerts] = useState<PriceAlertRow[]>([]);
-  const [categories, setCategories] = useState<CategoryRow[]>([]);
-  const [webhooks, setWebhooks] = useState<WebhookConfigRow[]>([]);
+export const AlertsView: React.FC<AlertsViewProps> = ({
+  user,
+  meta,
+  alerts,
+  categories,
+  ingredients,
+  loading,
+  onNotify,
+}) => {
   const [statusFilter, setStatusFilter] = useState<'all' | 'aberto' | 'reconhecido' | 'resolvido'>('all');
-  const [loading, setLoading] = useState(true);
-
-  const [newWh, setNewWh] = useState({
-    provider: 'slack' as WebhookConfigRow['provider'],
-    label: '',
-    webhookUrl: '',
-    minSeverity: 'aviso' as 'aviso' | 'critico',
-  });
-  const [testingId, setTestingId] = useState<number | null>(null);
-  const [thresholds, setThresholds] = useState<Record<number, string>>({});
-
-  const loadAll = useCallback(async () => {
-    setLoading(true);
-    try {
-      const data = await apiFetch<{
-        alerts: PriceAlertRow[];
-        categories: CategoryRow[];
-        webhooks: WebhookConfigRow[];
-      }>('/api/alerts');
-      setAlerts(data.alerts);
-      setCategories(data.categories);
-      setWebhooks(data.webhooks);
-      const tMap: Record<number, string> = {};
-      for (const c of data.categories) tMap[c.id] = String(c.alert_threshold_pct);
-      setThresholds(tMap);
-    } catch (err) {
-      onNotify((err as Error).message, 'error');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const [thresholds, setThresholds] = useState<Record<string, string>>({});
+  const [notifPermission, setNotifPermission] = useState<string>(
+    typeof Notification !== 'undefined' ? Notification.permission : 'unsupported',
+  );
 
   useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+    const tMap: Record<string, string> = {};
+    for (const c of categories) tMap[c.id] = String(c.alert_threshold_pct);
+    setThresholds(tMap);
+  }, [categories]);
 
-  const updateAlertStatus = async (id: number, status: 'aberto' | 'reconhecido' | 'resolvido') => {
+  const handleUpdateAlertStatus = async (
+    alert: PriceAlertRow,
+    status: 'reconhecido' | 'resolvido',
+  ) => {
+    if (!meta) return;
     try {
-      await apiFetch(`/api/alerts/${id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ status }),
+      await updateAlertStatusFs({
+        user,
+        meta,
+        alertId: alert.id,
+        ingredientName: alert.ingredient_name,
+        status,
       });
-      await loadAll();
-      onDataMutated();
-      onNotify(`Alerta marcado como "${status}".`, 'info');
+      onNotify(`Alerta de "${alert.ingredient_name}" marcado como "${status}".`, 'info');
     } catch (err) {
       onNotify((err as Error).message, 'error');
     }
   };
 
-  const handleSaveThreshold = async (catId: number) => {
-    const val = Number((thresholds[catId] || '').replace(',', '.'));
+  const handleSaveThreshold = async (cat: CategoryRow) => {
+    if (!meta) return;
+    const val = Number((thresholds[cat.id] || '').replace(',', '.'));
     if (!(val > 0)) {
       onNotify('Informe um percentual positivo.', 'error');
       return;
     }
     try {
-      await apiFetch(`/api/categories/${catId}/threshold`, {
-        method: 'PUT',
-        body: JSON.stringify({ alertThresholdPct: val, syncIngredients: true }),
+      await updateCategoryThresholdFs({
+        user,
+        meta,
+        category: cat,
+        alertThresholdPct: val,
+        ingredients,
       });
-      await loadAll();
-      onDataMutated();
-      onNotify('Margem de alerta da categoria e insumos atualizada.', 'info');
+      onNotify(`Margem de alerta da categoria "${cat.name}" e seus insumos atualizada.`, 'info');
     } catch (err) {
       onNotify((err as Error).message, 'error');
     }
   };
 
-  const handleCreateWebhook = async (e: React.FormEvent) => {
-    e.preventDefault();
-    try {
-      await apiFetch('/api/webhooks', {
-        method: 'POST',
-        body: JSON.stringify(newWh),
-      });
-      setNewWh({ provider: 'slack', label: '', webhookUrl: '', minSeverity: 'aviso' });
-      await loadAll();
-      onNotify('Canal de mensageria adicionado com sucesso.', 'info');
-    } catch (err) {
-      onNotify((err as Error).message, 'error');
+  const handleEnableBrowserNotifications = async () => {
+    if (typeof Notification === 'undefined') {
+      onNotify('Este navegador não suporta notificações nativas.', 'warn');
+      return;
     }
-  };
-
-  const handleTestWebhook = async (id: number) => {
-    setTestingId(id);
-    try {
-      const resp = await apiFetch<{ ok: boolean; status: string }>(`/api/webhooks/${id}/test`, {
-        method: 'POST',
+    const perm = await Notification.requestPermission();
+    setNotifPermission(perm);
+    if (perm === 'granted') {
+      new Notification('CustoBase — Notificações Ativas', {
+        body: 'Você receberá alertas imediatos quando uma cotação ultrapassar a margem da categoria.',
       });
-      await loadAll();
-      onNotify(`Disparo concluído: ${resp.status}`, resp.ok ? 'info' : 'warn');
-    } catch (err) {
-      await loadAll();
-      onNotify((err as Error).message, 'error');
-    } finally {
-      setTestingId(null);
-    }
-  };
-
-  const handleDeleteWebhook = async (id: number) => {
-    try {
-      await apiFetch(`/api/webhooks/${id}`, { method: 'DELETE' });
-      await loadAll();
-      onNotify('Integração de mensageria removida.', 'info');
-    } catch (err) {
-      onNotify((err as Error).message, 'error');
+      onNotify('Notificações automáticas do navegador ativadas!', 'info');
+    } else {
+      onNotify('Permissão de notificação negada pelo navegador.', 'warn');
     }
   };
 
@@ -135,7 +109,7 @@ export const AlertsView: React.FC<AlertsViewProps> = ({ user, onDataMutated, onN
             Monitoramento Proativo · Notificações automáticas quando a cotação exceder a margem
           </p>
           <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-            Alertas de Inflação e Mensageria
+            Alertas de Inflação e Margens
           </h1>
         </div>
         <div className="inline-flex items-center gap-1 rounded-lg bg-slate-100 dark:bg-slate-800 p-1 self-start">
@@ -247,7 +221,7 @@ export const AlertsView: React.FC<AlertsViewProps> = ({ user, onDataMutated, onN
                       {a.status === 'aberto' && (
                         <button
                           type="button"
-                          onClick={() => void updateAlertStatus(a.id, 'reconhecido')}
+                          onClick={() => void handleUpdateAlertStatus(a, 'reconhecido')}
                           className="text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white underline"
                         >
                           Reconhecer
@@ -256,7 +230,7 @@ export const AlertsView: React.FC<AlertsViewProps> = ({ user, onDataMutated, onN
                       {a.status !== 'resolvido' && (
                         <button
                           type="button"
-                          onClick={() => void updateAlertStatus(a.id, 'resolvido')}
+                          onClick={() => void handleUpdateAlertStatus(a, 'resolvido')}
                           className="text-xs font-medium text-emerald-700 dark:text-emerald-400 hover:underline"
                         >
                           Resolver
@@ -271,7 +245,7 @@ export const AlertsView: React.FC<AlertsViewProps> = ({ user, onDataMutated, onN
         </div>
       </section>
 
-      {/* Bottom Split: Category Thresholds + Messaging Webhooks */}
+      {/* Bottom Split: Category Thresholds + Browser & PWA Alert Channels */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
         <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6">
           <div className="flex items-center justify-between mb-4">
@@ -280,7 +254,7 @@ export const AlertsView: React.FC<AlertsViewProps> = ({ user, onDataMutated, onN
                 Margens de Alerta por Categoria
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Percentual máximo de alta mensal antes de disparar notificação
+                Percentual máximo de alta mensal antes de disparar notificação automática
               </p>
             </div>
             <Bell className="w-4 h-4 text-slate-400" />
@@ -311,7 +285,7 @@ export const AlertsView: React.FC<AlertsViewProps> = ({ user, onDataMutated, onN
                   {user.role === 'admin' && (
                     <button
                       type="button"
-                      onClick={() => void handleSaveThreshold(cat.id)}
+                      onClick={() => void handleSaveThreshold(cat)}
                       className="rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
                     >
                       Aplicar
@@ -323,115 +297,68 @@ export const AlertsView: React.FC<AlertsViewProps> = ({ user, onDataMutated, onN
           </div>
         </section>
 
-        <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6">
-          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            Integração com Mensageria (Webhooks)
-          </h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 mb-5">
-            Centralize alertas críticos em Slack, Microsoft Teams, Discord, Telegram ou API corporativa
-          </p>
-
-          {user.role === 'admin' && (
-            <form onSubmit={handleCreateWebhook} className="space-y-3 mb-6 pb-6 border-b border-slate-200 dark:border-slate-800">
-              <div className="grid grid-cols-2 gap-3">
-                <select
-                  value={newWh.provider}
-                  onChange={(e) =>
-                    setNewWh({ ...newWh, provider: e.target.value as WebhookConfigRow['provider'] })
-                  }
-                  className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-slate-100"
-                >
-                  <option value="slack">Slack Incoming Webhook</option>
-                  <option value="teams">Microsoft Teams</option>
-                  <option value="discord">Discord Webhook</option>
-                  <option value="telegram">Telegram Bot / Relay</option>
-                  <option value="custom">API Webhook Corporativa</option>
-                </select>
-                <select
-                  value={newWh.minSeverity}
-                  onChange={(e) =>
-                    setNewWh({ ...newWh, minSeverity: e.target.value as 'aviso' | 'critico' })
-                  }
-                  className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-slate-100"
-                >
-                  <option value="aviso">Todos os alertas (Aviso + Crítico)</option>
-                  <option value="critico">Somente eventos críticos</option>
-                </select>
-              </div>
-              <input
-                type="text"
-                required
-                placeholder="Nome do canal (ex: #compras-alertas)"
-                value={newWh.label}
-                onChange={(e) => setNewWh({ ...newWh, label: e.target.value })}
-                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-slate-100"
-              />
-              <div className="flex gap-2">
-                <input
-                  type="url"
-                  required
-                  placeholder="https://hooks.slack.com/services/..."
-                  value={newWh.webhookUrl}
-                  onChange={(e) => setNewWh({ ...newWh, webhookUrl: e.target.value })}
-                  className="flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-mono text-slate-900 dark:text-slate-100"
-                />
-                <button
-                  type="submit"
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-emerald-800 whitespace-nowrap"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  Adicionar
-                </button>
-              </div>
-            </form>
-          )}
-
-          {webhooks.length === 0 ? (
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              Nenhum webhook configurado ainda. Cadastre um endpoint do Slack, Teams ou Discord acima para disparar alertas automáticos em tempo real.
-            </p>
-          ) : (
-            <div className="divide-y divide-slate-100 dark:divide-slate-800">
-              {webhooks.map((wh) => (
-                <div key={wh.id} className="py-3 flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="text-xs font-medium text-slate-900 dark:text-slate-100">
-                      {wh.label} · {wh.provider.toUpperCase()}
-                    </div>
-                    <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
-                      {wh.webhook_url}
-                    </div>
-                    {wh.last_status && (
-                      <div className="text-[11px] text-slate-500 mt-0.5">
-                        Último teste: {wh.last_status}
-                      </div>
-                    )}
-                  </div>
-                  {user.role === 'admin' && (
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        disabled={testingId === wh.id}
-                        onClick={() => void handleTestWebhook(wh.id)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
-                      >
-                        <Send className="w-3 h-3" />
-                        {testingId === wh.id ? 'Enviando...' : 'Testar'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleDeleteWebhook(wh.id)}
-                        aria-label="Remover webhook"
-                        className="p-1.5 text-slate-400 hover:text-red-700 dark:hover:text-red-400"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  )}
-                </div>
-              ))}
+        <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Notificações Automáticas no Navegador &amp; PWA
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Receba avisos nativos no computador ou celular assim que uma cotação mensal exceder a margem definida.
+              </p>
             </div>
-          )}
+            <BellRing className="w-4 h-4 text-emerald-700 dark:text-emerald-400 shrink-0" />
+          </div>
+
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-4 space-y-3 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-500">Status de permissão no navegador:</span>
+              <span
+                className={`font-mono font-semibold ${
+                  notifPermission === 'granted'
+                    ? 'text-emerald-700 dark:text-emerald-400'
+                    : notifPermission === 'denied'
+                      ? 'text-red-700 dark:text-red-400'
+                      : 'text-amber-700 dark:text-amber-400'
+                }`}
+              >
+                {notifPermission === 'granted'
+                  ? 'Ativado'
+                  : notifPermission === 'denied'
+                    ? 'Bloqueado'
+                    : notifPermission === 'unsupported'
+                      ? 'Não suportado'
+                      : 'Aguardando permissão'}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void handleEnableBrowserNotifications()}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-700 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-800 transition-colors"
+            >
+              <BellRing className="w-3.5 h-3.5" />
+              {notifPermission === 'granted'
+                ? 'Enviar Notificação de Teste'
+                : 'Ativar Notificações do Navegador'}
+            </button>
+          </div>
+
+          <div className="space-y-2.5 text-xs text-slate-600 dark:text-slate-400 pt-2 border-t border-slate-200 dark:border-slate-800">
+            <div className="flex items-center gap-2 font-semibold text-slate-800 dark:text-slate-200">
+              <ShieldAlert className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+              Regras de Classificação Automática
+            </div>
+            <p className="leading-relaxed">
+              <strong>Aviso:</strong> disparado automaticamente quando a variação mensal (MoM) supera a margem da categoria (ex: &gt; 5,0%).
+            </p>
+            <p className="leading-relaxed">
+              <strong>Crítico:</strong> disparado quando a alta mensal ultrapassa 1,5× o teto definido, destacando o item no painel e na tabela de custos.
+            </p>
+            <p className="leading-relaxed">
+              <strong>Trava de integridade:</strong> alertas marcados como <em>Resolvido</em> são bloqueados contra regressão pelas regras do Cloud Firestore (somente Administradores podem reabrir).
+            </p>
+          </div>
         </section>
       </div>
     </div>

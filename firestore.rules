@@ -1,0 +1,662 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Pillar 0: Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ==================== PRIMITIVES & IDENTITY HELPERS ====================
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isVerified() && request.auth.uid == uid;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerified() && request.auth.token.email == 'tiago.rodrigues2933@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isWorkspaceMember() {
+      return isAdmin() || (
+        isVerified() &&
+        exists(/databases/$(database)/documents/workspaceMeta/default) &&
+        request.auth.uid in get(/databases/$(database)/documents/workspaceMeta/default).data.memberIds
+      );
+    }
+
+    function isValidWorkspaceOwnerId(oid) {
+      return (isAdmin() && oid == request.auth.uid) || (
+        exists(/databases/$(database)/documents/workspaceMeta/default) &&
+        oid == get(/databases/$(database)/documents/workspaceMeta/default).data.ownerId
+      );
+    }
+
+    function isValidMemberList(list) {
+      return list is list &&
+        list.size() >= 1 &&
+        list.size() <= 25 &&
+        list[0] is string &&
+        list[0].size() >= 1 &&
+        list[0].size() <= 128;
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isPositiveNumber(val) {
+      return val is number && val > 0;
+    }
+
+    function isNonNegativeNumber(val) {
+      return val is number && val >= 0;
+    }
+
+    // ==================== ENTITY VALIDATION BLUEPRINTS ====================
+    function isValidAdminMarker(data) {
+      return data.keys().hasAll(['uid', 'email', 'grantedBy', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'grantedBy', 'createdAt']) &&
+        isValidId(data.uid) &&
+        isValidString(data.email, 3, 200) &&
+        isValidString(data.grantedBy, 1, 128) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'name', 'email', 'role', 'active', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'name', 'email', 'role', 'active', 'workspaceOwnerId', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        isValidString(data.name, 1, 120) &&
+        isValidString(data.email, 3, 200) &&
+        data.role in ['admin', 'funcionario'] &&
+        data.active is bool &&
+        (!('workspaceOwnerId' in data) || isValidString(data.workspaceOwnerId, 0, 128)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceMeta(data) {
+      return data.keys().hasAll([
+          'id', 'seeded', 'ownerId', 'memberIds',
+          'retentionAuditDays', 'retentionAlertsDays', 'retentionBackupsDays',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'seeded', 'ownerId', 'memberIds',
+          'retentionAuditDays', 'retentionAlertsDays', 'retentionBackupsDays',
+          'lastRetentionRunAt', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidString(data.id, 1, 64) &&
+        data.seeded is bool &&
+        isValidId(data.ownerId) &&
+        isValidMemberList(data.memberIds) &&
+        data.retentionAuditDays is number && data.retentionAuditDays >= 7 && data.retentionAuditDays <= 3650 &&
+        data.retentionAlertsDays is number && data.retentionAlertsDays >= 7 && data.retentionAlertsDays <= 3650 &&
+        data.retentionBackupsDays is number && data.retentionBackupsDays >= 7 && data.retentionBackupsDays <= 3650 &&
+        (!('lastRetentionRunAt' in data) || data.lastRetentionRunAt == null || isValidString(data.lastRetentionRunAt, 0, 64)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCategory(data) {
+      return data.keys().hasAll([
+          'id', 'name', 'description', 'alertThresholdPct', 'sortOrder',
+          'ownerId', 'memberIds', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'name', 'description', 'alertThresholdPct', 'sortOrder',
+          'ownerId', 'memberIds', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidString(data.name, 1, 100) &&
+        isValidString(data.description, 0, 300) &&
+        data.alertThresholdPct is number && data.alertThresholdPct > 0 && data.alertThresholdPct <= 500 &&
+        isNonNegativeNumber(data.sortOrder) &&
+        isValidId(data.ownerId) &&
+        isValidMemberList(data.memberIds) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidIngredient(data) {
+      return data.keys().hasAll([
+          'id', 'sku', 'name', 'categoryId', 'categoryName', 'categorySortOrder',
+          'unit', 'supplier', 'packageSize', 'baseCost', 'alertThresholdPct',
+          'prices', 'active', 'sortOrder', 'ownerId', 'memberIds', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'sku', 'name', 'categoryId', 'categoryName', 'categorySortOrder',
+          'unit', 'supplier', 'packageSize', 'baseCost', 'alertThresholdPct',
+          'prices', 'active', 'sortOrder', 'ownerId', 'memberIds', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidString(data.sku, 1, 40) &&
+        isValidString(data.name, 1, 140) &&
+        isValidId(data.categoryId) &&
+        isValidString(data.categoryName, 1, 100) &&
+        isNonNegativeNumber(data.categorySortOrder) &&
+        isValidString(data.unit, 1, 20) &&
+        isValidString(data.supplier, 0, 140) &&
+        isPositiveNumber(data.packageSize) &&
+        (data.baseCost == null || isPositiveNumber(data.baseCost)) &&
+        data.alertThresholdPct is number && data.alertThresholdPct > 0 && data.alertThresholdPct <= 500 &&
+        data.prices is map && data.prices.size() <= 36 &&
+        data.active is bool &&
+        isNonNegativeNumber(data.sortOrder) &&
+        isValidId(data.ownerId) &&
+        isValidMemberList(data.memberIds) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRecipe(data) {
+      return data.keys().hasAll([
+          'id', 'name', 'category', 'yieldPortions', 'prepMinutes',
+          'laborOverhead', 'notes', 'items', 'ownerId', 'memberIds', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'name', 'category', 'yieldPortions', 'prepMinutes',
+          'laborOverhead', 'notes', 'items', 'ownerId', 'memberIds', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidString(data.name, 1, 160) &&
+        isValidString(data.category, 1, 80) &&
+        isPositiveNumber(data.yieldPortions) &&
+        isNonNegativeNumber(data.prepMinutes) &&
+        isNonNegativeNumber(data.laborOverhead) &&
+        isValidString(data.notes, 0, 500) &&
+        data.items is list && data.items.size() <= 30 &&
+        (data.items.size() == 0 || data.items[0] is map) &&
+        isValidId(data.ownerId) &&
+        isValidMemberList(data.memberIds) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidProduct(data) {
+      return data.keys().hasAll([
+          'id', 'sku', 'name', 'recipeId', 'sellingPrice', 'packagingCost',
+          'targetMarginPct', 'monthlyVolume', 'ownerId', 'memberIds', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'sku', 'name', 'recipeId', 'sellingPrice', 'packagingCost',
+          'targetMarginPct', 'monthlyVolume', 'ownerId', 'memberIds', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidString(data.sku, 1, 40) &&
+        isValidString(data.name, 1, 160) &&
+        (data.recipeId == null || isValidId(data.recipeId)) &&
+        isPositiveNumber(data.sellingPrice) &&
+        isNonNegativeNumber(data.packagingCost) &&
+        data.targetMarginPct is number && data.targetMarginPct > 0 && data.targetMarginPct < 100 &&
+        isNonNegativeNumber(data.monthlyVolume) &&
+        isValidId(data.ownerId) &&
+        isValidMemberList(data.memberIds) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAlert(data) {
+      return data.keys().hasAll([
+          'id', 'ingredientId', 'ingredientName', 'sku', 'unit', 'categoryName',
+          'yearMonth', 'previousPrice', 'currentPrice', 'variationPct', 'thresholdPct',
+          'severity', 'status', 'notifiedChannels', 'createdByUid',
+          'ownerId', 'memberIds', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ingredientId', 'ingredientName', 'sku', 'unit', 'categoryName',
+          'yearMonth', 'previousPrice', 'currentPrice', 'variationPct', 'thresholdPct',
+          'severity', 'status', 'notifiedChannels', 'createdByUid',
+          'ownerId', 'memberIds', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.ingredientId) &&
+        isValidString(data.ingredientName, 1, 140) &&
+        isValidString(data.sku, 1, 40) &&
+        isValidString(data.unit, 0, 20) &&
+        isValidString(data.categoryName, 1, 100) &&
+        isValidString(data.yearMonth, 7, 7) && data.yearMonth.matches('^20[2-9][0-9]-(0[1-9]|1[0-2])$') &&
+        isPositiveNumber(data.previousPrice) &&
+        isPositiveNumber(data.currentPrice) &&
+        data.variationPct is number &&
+        isPositiveNumber(data.thresholdPct) &&
+        data.severity in ['aviso', 'critico'] &&
+        data.status in ['aberto', 'reconhecido', 'resolvido'] &&
+        isValidString(data.notifiedChannels, 0, 120) &&
+        isValidId(data.createdByUid) &&
+        isValidId(data.ownerId) &&
+        isValidMemberList(data.memberIds) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTransaction(data) {
+      return data.keys().hasAll([
+          'id', 'transactionDate', 'categoryId', 'categoryName', 'ingredientId', 'ingredientName',
+          'userId', 'userName', 'type', 'quantity', 'unitAmount', 'totalAmount', 'notes',
+          'ownerId', 'memberIds', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'transactionDate', 'categoryId', 'categoryName', 'ingredientId', 'ingredientName',
+          'userId', 'userName', 'type', 'quantity', 'unitAmount', 'totalAmount', 'notes',
+          'ownerId', 'memberIds', 'createdAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidString(data.transactionDate, 10, 10) &&
+        data.transactionDate.matches('^20[2-9][0-9]-[0-1][0-9]-[0-3][0-9]$') &&
+        isValidId(data.categoryId) &&
+        isValidString(data.categoryName, 1, 100) &&
+        (data.ingredientId == null || isValidId(data.ingredientId)) &&
+        (data.ingredientName == null || isValidString(data.ingredientName, 0, 140)) &&
+        isValidId(data.userId) &&
+        isValidString(data.userName, 1, 120) &&
+        data.type in ['compra', 'ajuste', 'receita'] &&
+        isPositiveNumber(data.quantity) &&
+        isPositiveNumber(data.unitAmount) &&
+        isPositiveNumber(data.totalAmount) &&
+        isValidString(data.notes, 0, 300) &&
+        isValidId(data.ownerId) &&
+        isValidMemberList(data.memberIds) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll([
+          'id', 'tableName', 'recordId', 'action', 'userId', 'userEmail',
+          'summary', 'ownerId', 'memberIds', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'tableName', 'recordId', 'action', 'userId', 'userEmail',
+          'summary', 'ownerId', 'memberIds', 'createdAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidString(data.tableName, 1, 60) &&
+        (data.recordId == null || isValidString(data.recordId, 0, 80)) &&
+        data.action in ['INSERT', 'UPDATE', 'DELETE', 'IMPORT', 'BACKUP', 'RESTORE', 'RETENTION', 'SEED'] &&
+        isValidId(data.userId) &&
+        isValidString(data.userEmail, 3, 200) &&
+        isValidString(data.summary, 1, 600) &&
+        isValidId(data.ownerId) &&
+        isValidMemberList(data.memberIds) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidBackupRecord(data) {
+      return data.keys().hasAll([
+          'id', 'destination', 'filename', 'sizeBytes', 'driveFileId',
+          'checksumSha256', 'createdByUid', 'createdByEmail',
+          'ownerId', 'memberIds', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'destination', 'filename', 'sizeBytes', 'driveFileId',
+          'checksumSha256', 'createdByUid', 'createdByEmail',
+          'ownerId', 'memberIds', 'createdAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.destination in ['google_drive', 'json_snapshot'] &&
+        isValidString(data.filename, 1, 160) &&
+        isNonNegativeNumber(data.sizeBytes) &&
+        (data.driveFileId == null || isValidString(data.driveFileId, 0, 160)) &&
+        isValidString(data.checksumSha256, 0, 128) &&
+        isValidId(data.createdByUid) &&
+        isValidString(data.createdByEmail, 3, 200) &&
+        isValidId(data.ownerId) &&
+        isValidMemberList(data.memberIds) &&
+        data.createdAt is timestamp;
+    }
+
+    // ==================== COLLECTION MATCH RULES ====================
+
+    // 1. Admins registry (strictly admin-managed)
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && isVerified() && (request.auth.uid == uid || isAdmin());
+      allow list: if isVerified() && (resource.data.uid == request.auth.uid || isBootstrappedAdmin());
+      allow create: if isValidId(uid) && isVerified() && isValidAdminMarker(incoming()) &&
+        incoming().uid == uid &&
+        incoming().grantedBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        isAdmin();
+      allow update: if false;
+      allow delete: if isValidId(uid) && isAdmin() && uid != request.auth.uid;
+    }
+
+    // 2. Users collection (PII isolated to owner or admin; zero role self-escalation)
+    match /users/{uid} {
+      allow get: if isValidId(uid) && isVerified() && (request.auth.uid == uid || isAdmin());
+      allow list: if isVerified() && (
+        resource.data.uid == request.auth.uid ||
+        resource.data.workspaceOwnerId == request.auth.uid ||
+        isBootstrappedAdmin()
+      );
+      allow create: if isValidId(uid) && isVerified() && isValidUserProfile(incoming()) &&
+        incoming().uid == uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          (request.auth.uid == uid && incoming().email == request.auth.token.email && incoming().role == 'funcionario' && incoming().active == true) ||
+          (isBootstrappedAdmin() && request.auth.uid == uid && incoming().email == request.auth.token.email && incoming().role == 'admin') ||
+          isAdmin()
+        );
+      allow update: if isValidId(uid) && isVerified() && isValidUserProfile(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Tier 1: Admin updating role, status, or workspace link
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'active', 'name', 'workspaceOwnerId', 'updatedAt'])) ||
+          // Tier 2: Owner updating display name only (cannot alter role or active)
+          (isOwner(uid) && incoming().role == existing().role && incoming().active == existing().active &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']))
+        );
+      allow delete: if isValidId(uid) && isAdmin() && uid != request.auth.uid;
+    }
+
+    // 3. Master Workspace Metadata (Master Gate for team membership & retention)
+    match /workspaceMeta/{metaId} {
+      allow get: if isValidId(metaId) && isVerified() && (
+        existing().ownerId == request.auth.uid ||
+        request.auth.uid in existing().memberIds ||
+        isAdmin()
+      );
+      allow list: if isVerified() && (
+        resource.data.ownerId == request.auth.uid ||
+        request.auth.uid in resource.data.memberIds
+      );
+      allow create: if isValidId(metaId) && isVerified() && isValidWorkspaceMeta(incoming()) &&
+        incoming().id == metaId &&
+        incoming().ownerId == request.auth.uid &&
+        request.auth.uid in incoming().memberIds &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+      allow update: if isValidId(metaId) && isVerified() && isValidWorkspaceMeta(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        isAdmin() &&
+        (
+          incoming().diff(existing()).affectedKeys().hasOnly(['memberIds', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['retentionAuditDays', 'retentionAlertsDays', 'retentionBackupsDays', 'lastRetentionRunAt', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['seeded', 'updatedAt'])
+        );
+      allow delete: if false;
+    }
+
+    // 4. Categories (10 official categories)
+    match /categories/{categoryId} {
+      allow get: if isValidId(categoryId) && isVerified() && (
+        existing().ownerId == request.auth.uid ||
+        request.auth.uid in existing().memberIds ||
+        isAdmin()
+      );
+      allow list: if isVerified() && (
+        resource.data.ownerId == request.auth.uid ||
+        request.auth.uid in resource.data.memberIds
+      );
+      allow create: if isValidId(categoryId) && isVerified() && isValidCategory(incoming()) &&
+        incoming().id == categoryId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isValidWorkspaceOwnerId(incoming().ownerId) &&
+        request.auth.uid in incoming().memberIds &&
+        isWorkspaceMember();
+      allow update: if isValidId(categoryId) && isVerified() && isValidCategory(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'description', 'sortOrder', 'alertThresholdPct', 'memberIds', 'updatedAt'
+        ]);
+      allow delete: if isValidId(categoryId) && isAdmin();
+    }
+
+    // 5. Official Ingredients (114 official items + 12-month price history map)
+    match /ingredients/{ingredientId} {
+      allow get: if isValidId(ingredientId) && isVerified() && (
+        existing().ownerId == request.auth.uid ||
+        request.auth.uid in existing().memberIds ||
+        isAdmin()
+      );
+      allow list: if isVerified() && (
+        resource.data.ownerId == request.auth.uid ||
+        request.auth.uid in resource.data.memberIds
+      );
+      allow create: if isValidId(ingredientId) && isVerified() && isValidIngredient(incoming()) &&
+        incoming().id == ingredientId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isValidWorkspaceOwnerId(incoming().ownerId) &&
+        request.auth.uid in incoming().memberIds &&
+        isWorkspaceMember();
+      allow update: if isValidId(ingredientId) && isVerified() && isValidIngredient(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Tier 1: Admin full update or memberIds sync
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'sku', 'categoryId', 'categoryName', 'categorySortOrder', 'unit',
+            'supplier', 'packageSize', 'baseCost', 'alertThresholdPct', 'prices',
+            'active', 'sortOrder', 'memberIds', 'updatedAt'
+          ])) ||
+          // Tier 2: Workspace member updating monthly quotations and initializing baseCost
+          (isWorkspaceMember() && request.auth.uid in existing().memberIds &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['prices', 'baseCost', 'updatedAt']))
+        );
+      allow delete: if isValidId(ingredientId) && isAdmin();
+    }
+
+    // 6. Recipes (Technical Sheets)
+    match /recipes/{recipeId} {
+      allow get: if isValidId(recipeId) && isVerified() && (
+        existing().ownerId == request.auth.uid ||
+        request.auth.uid in existing().memberIds ||
+        isAdmin()
+      );
+      allow list: if isVerified() && (
+        resource.data.ownerId == request.auth.uid ||
+        request.auth.uid in resource.data.memberIds
+      );
+      allow create: if isValidId(recipeId) && isVerified() && isValidRecipe(incoming()) &&
+        incoming().id == recipeId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isValidWorkspaceOwnerId(incoming().ownerId) &&
+        request.auth.uid in incoming().memberIds &&
+        isAdmin();
+      allow update: if isValidId(recipeId) && isVerified() && isValidRecipe(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'category', 'yieldPortions', 'prepMinutes', 'laborOverhead', 'notes', 'items', 'memberIds', 'updatedAt'
+        ]);
+      allow delete: if isValidId(recipeId) && isAdmin();
+    }
+
+    // 7. Products (Menu CMV & Margin)
+    match /products/{productId} {
+      allow get: if isValidId(productId) && isVerified() && (
+        existing().ownerId == request.auth.uid ||
+        request.auth.uid in existing().memberIds ||
+        isAdmin()
+      );
+      allow list: if isVerified() && (
+        resource.data.ownerId == request.auth.uid ||
+        request.auth.uid in resource.data.memberIds
+      );
+      allow create: if isValidId(productId) && isVerified() && isValidProduct(incoming()) &&
+        incoming().id == productId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isValidWorkspaceOwnerId(incoming().ownerId) &&
+        request.auth.uid in incoming().memberIds &&
+        isWorkspaceMember();
+      allow update: if isValidId(productId) && isVerified() && isValidProduct(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'sku', 'recipeId', 'sellingPrice', 'packagingCost',
+            'targetMarginPct', 'monthlyVolume', 'memberIds', 'updatedAt'
+          ])) ||
+          (isWorkspaceMember() && request.auth.uid in existing().memberIds &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['sellingPrice', 'updatedAt']))
+        );
+      allow delete: if isValidId(productId) && isAdmin();
+    }
+
+    // 8. Margin Price Alerts (Terminal State Locking on 'resolvido')
+    match /alerts/{alertId} {
+      allow get: if isValidId(alertId) && isVerified() && (
+        existing().ownerId == request.auth.uid ||
+        request.auth.uid in existing().memberIds ||
+        isAdmin()
+      );
+      allow list: if isVerified() && (
+        resource.data.ownerId == request.auth.uid ||
+        request.auth.uid in resource.data.memberIds
+      );
+      allow create: if isValidId(alertId) && isVerified() && isValidAlert(incoming()) &&
+        incoming().id == alertId &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isValidWorkspaceOwnerId(incoming().ownerId) &&
+        request.auth.uid in incoming().memberIds &&
+        isWorkspaceMember();
+      allow update: if isValidId(alertId) && isVerified() && isValidAlert(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Tier 1: Admin override or member sync
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notifiedChannels', 'memberIds', 'updatedAt'])) ||
+          // Tier 2: Member progressing non-terminal alert to reconhecido/resolvido
+          (isWorkspaceMember() && request.auth.uid in existing().memberIds &&
+            existing().status != 'resolvido' &&
+            incoming().status in ['reconhecido', 'resolvido'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+        );
+      allow delete: if isValidId(alertId) && isAdmin();
+    }
+
+    // 9. Financial Transactions (Positive monetary check & immutable after creation)
+    match /transactions/{transactionId} {
+      allow get: if isValidId(transactionId) && isVerified() && (
+        existing().ownerId == request.auth.uid ||
+        request.auth.uid in existing().memberIds ||
+        isAdmin()
+      );
+      allow list: if isVerified() && (
+        resource.data.ownerId == request.auth.uid ||
+        request.auth.uid in resource.data.memberIds
+      );
+      allow create: if isValidId(transactionId) && isVerified() && isValidTransaction(incoming()) &&
+        incoming().id == transactionId &&
+        incoming().userId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        isValidWorkspaceOwnerId(incoming().ownerId) &&
+        request.auth.uid in incoming().memberIds &&
+        isWorkspaceMember();
+      allow update: if isValidId(transactionId) && isVerified() && isValidTransaction(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['memberIds']);
+      allow delete: if isValidId(transactionId) && isAdmin();
+    }
+
+    // 10. Immutable Audit Logs
+    match /auditLogs/{logId} {
+      allow get: if isValidId(logId) && isVerified() && (
+        existing().ownerId == request.auth.uid ||
+        request.auth.uid in existing().memberIds ||
+        isAdmin()
+      );
+      allow list: if isVerified() && (
+        resource.data.ownerId == request.auth.uid ||
+        request.auth.uid in resource.data.memberIds
+      );
+      allow create: if isValidId(logId) && isVerified() && isValidAuditLog(incoming()) &&
+        incoming().id == logId &&
+        incoming().userId == request.auth.uid &&
+        incoming().userEmail == request.auth.token.email &&
+        incoming().createdAt == request.time &&
+        isValidWorkspaceOwnerId(incoming().ownerId) &&
+        request.auth.uid in incoming().memberIds &&
+        isWorkspaceMember();
+      allow update: if false;
+      allow delete: if isValidId(logId) && isAdmin();
+    }
+
+    // 11. Cloud & Local Backup History
+    match /backupHistory/{backupId} {
+      allow get: if isValidId(backupId) && isVerified() && (
+        existing().ownerId == request.auth.uid ||
+        request.auth.uid in existing().memberIds ||
+        isAdmin()
+      );
+      allow list: if isVerified() && (
+        resource.data.ownerId == request.auth.uid ||
+        request.auth.uid in resource.data.memberIds
+      );
+      allow create: if isValidId(backupId) && isVerified() && isValidBackupRecord(incoming()) &&
+        incoming().id == backupId &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().createdByEmail == request.auth.token.email &&
+        incoming().createdAt == request.time &&
+        isValidWorkspaceOwnerId(incoming().ownerId) &&
+        request.auth.uid in incoming().memberIds &&
+        isWorkspaceMember();
+      allow update: if isValidId(backupId) && isVerified() && isValidBackupRecord(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAt == existing().createdAt &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['memberIds']);
+      allow delete: if isValidId(backupId) && isAdmin();
+    }
+  }
+}
