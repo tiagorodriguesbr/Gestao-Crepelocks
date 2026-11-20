@@ -165,7 +165,7 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
               Insumos Acima da Referência Mensal ({outliers.length})
             </h2>
             <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-              Itens cuja variação mensal superou o teto configurado para a respectiva categoria
+              Itens cuja variação desde a cotação anterior superou o teto configurado para a categoria
             </p>
           </div>
           <button
@@ -183,9 +183,9 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
               <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 text-[11px] font-medium text-slate-500">
                 <th className="py-3 pl-6 pr-3">Ingrediente</th>
                 <th className="py-3 px-3">Categoria</th>
-                <th className="py-3 px-3 text-right">Mês Anterior</th>
-                <th className="py-3 px-3 text-right">Preço Atual</th>
-                <th className="py-3 px-3 text-right">Var. Mês</th>
+                <th className="py-3 px-3 text-right">Cotação anterior</th>
+                <th className="py-3 px-3 text-right">Cotação mais recente</th>
+                <th className="py-3 px-3 text-right">Variação</th>
                 <th className="py-3 px-3 text-right">Ref. Categoria</th>
                 <th className="py-3 pl-3 pr-6 text-right">Acum. 12M</th>
               </tr>
@@ -238,39 +238,45 @@ export const InsightsView: React.FC<InsightsViewProps> = ({
           <div className="flex items-center gap-2 mb-4">
             <TrendingUp className="w-4 h-4 text-red-600 dark:text-red-400" />
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              Maiores Altas do Mês
+              Maiores altas na última comparação
             </h2>
           </div>
-          <div className="divide-y divide-slate-100 dark:divide-slate-800/80 text-xs">
-            {topRisers.slice(0, 6).map((item) => (
-              <div key={item.id} className="py-2.5 flex items-center justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="font-medium text-slate-900 dark:text-slate-100 truncate">
-                    {item.name}
+          {topRisers.length === 0 ? (
+            <p className="text-xs text-slate-500 py-6">
+              Nenhuma alta de preço registrada na última comparação disponível.
+            </p>
+          ) : (
+            <div className="divide-y divide-slate-100 dark:divide-slate-800/80 text-xs">
+              {topRisers.slice(0, 6).map((item) => (
+                <div key={item.id} className="py-2.5 flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                      {item.name}
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      {item.category_name} · {formatCurrencyBRL(item.previousPrice)} →{' '}
+                      {item.currentPrice !== null ? formatCurrencyBRL(item.currentPrice) : '—'}
+                    </div>
                   </div>
-                  <div className="text-[11px] text-slate-500">
-                    {item.category_name} · {formatCurrencyBRL(item.previousPrice)} →{' '}
-                    {item.currentPrice !== null ? formatCurrencyBRL(item.currentPrice) : '—'}
-                  </div>
+                  <span className="font-mono font-semibold tabular-nums text-red-700 dark:text-red-400 whitespace-nowrap">
+                    {formatPercentSigned(item.momPct)}
+                  </span>
                 </div>
-                <span className="font-mono font-semibold tabular-nums text-red-700 dark:text-red-400 whitespace-nowrap">
-                  {formatPercentSigned(item.momPct)}
-                </span>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          )}
         </div>
 
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6">
           <div className="flex items-center gap-2 mb-4">
             <TrendingDown className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              Maiores Quedas do Mês (Alívio de Custo)
+              Maiores quedas na última comparação (redução de custo)
             </h2>
           </div>
           {topDrops.length === 0 ? (
             <p className="text-xs text-slate-500 py-6">
-              Nenhuma redução de preço registrada na competência mais recente.
+              Nenhuma redução de preço registrada na última comparação disponível.
             </p>
           ) : (
             <div className="divide-y divide-slate-100 dark:divide-slate-800/80 text-xs">

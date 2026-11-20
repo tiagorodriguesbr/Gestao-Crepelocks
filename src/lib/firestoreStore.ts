@@ -759,6 +759,7 @@ export function subscribeStoreData(
     store,
     categories: [],
     ingredients: [],
+    pricingCostOverrides: {},
     recipes: [],
     products: [],
     auditLogs: [],
@@ -769,13 +770,18 @@ export function subscribeStoreData(
   const hydrated = {
     categories: false,
     ingredients: false,
+    pricingCostOverrides: false,
     recipes: false,
     products: false,
   };
 
   const emit = () => {
     state.coreReady =
-      hydrated.categories && hydrated.ingredients && hydrated.recipes && hydrated.products;
+      hydrated.categories &&
+      hydrated.ingredients &&
+      hydrated.pricingCostOverrides &&
+      hydrated.recipes &&
+      hydrated.products;
     onData({ ...state, store });
   };
   const unsubs: Unsubscribe[] = [];
@@ -920,6 +926,27 @@ export function subscribeStoreData(
             return a.name.localeCompare(b.name, 'pt-BR');
           });
         hydrated.products = true;
+        emit();
+      },
+      (err) => onError(err),
+    ),
+  );
+
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, `${base}/pricingCostOverrides`), memberFilter),
+      (snap) => {
+        const overrides: Record<string, number> = {};
+        for (const overrideDoc of snap.docs) {
+          const unitPrice = overrideDoc.data().unitPrice;
+          if (typeof unitPrice !== 'number' || !Number.isFinite(unitPrice) || unitPrice <= 0) {
+            onError(new Error(`Custo de precificação inválido no documento ${overrideDoc.id}.`));
+            return;
+          }
+          overrides[overrideDoc.id] = unitPrice;
+        }
+        state.pricingCostOverrides = overrides;
+        hydrated.pricingCostOverrides = true;
         emit();
       },
       (err) => onError(err),
@@ -1092,6 +1119,72 @@ export async function upsertIngredientPriceFs(
   }
 }
 
+export async function saveIngredientPricingCostOverrideFs(
+  store: StoreDoc,
+  currentUser: AuthUser,
+  ingredient: FsIngredientDoc,
+  unitPrice: number,
+): Promise<void> {
+  if (!Number.isFinite(unitPrice) || unitPrice <= 0) {
+    throw new Error('O custo usado na precificação deve ser maior que zero.');
+  }
+  const rounded =
+    Math.abs(unitPrice * 100 - Math.round(unitPrice * 100)) > 1e-6 || unitPrice < 1
+      ? Number(unitPrice.toFixed(4))
+      : Number(unitPrice.toFixed(2));
+  const memberIds = ensureMemberIds(store, currentUser.uid);
+
+  try {
+    await setDoc(
+      doc(db, `stores/${store.id}/pricingCostOverrides`, ingredient.id),
+      {
+        id: ingredient.id,
+        storeId: store.id,
+        ingredientId: ingredient.id,
+        unitPrice: rounded,
+        ownerId: store.ownerId,
+        memberIds,
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true },
+    );
+    await writeStoreAuditLog(store, currentUser, {
+      tableName: 'pricingCostOverrides',
+      recordId: ingredient.id,
+      action: 'UPDATE',
+      summary: `Custo usado na precificação de "${ingredient.name}" definido como R$ ${rounded.toFixed(2).replace('.', ',')}.`,
+    });
+  } catch (err) {
+    handleFirestoreError(
+      err,
+      OperationType.WRITE,
+      `stores/${store.id}/pricingCostOverrides/${ingredient.id}`,
+    );
+  }
+}
+
+export async function clearIngredientPricingCostOverrideFs(
+  store: StoreDoc,
+  currentUser: AuthUser,
+  ingredient: FsIngredientDoc,
+): Promise<void> {
+  try {
+    await deleteDoc(doc(db, `stores/${store.id}/pricingCostOverrides`, ingredient.id));
+    await writeStoreAuditLog(store, currentUser, {
+      tableName: 'pricingCostOverrides',
+      recordId: ingredient.id,
+      action: 'DELETE',
+      summary: `Override do custo de precificação de "${ingredient.name}" removido.`,
+    });
+  } catch (err) {
+    handleFirestoreError(
+      err,
+      OperationType.DELETE,
+      `stores/${store.id}/pricingCostOverrides/${ingredient.id}`,
+    );
+  }
+}
+
 export async function addMonthColumnFs(
   store: StoreDoc,
   currentUser: AuthUser,
@@ -1207,7 +1300,10 @@ export async function deleteIngredientFs(
   ingredient: FsIngredientDoc,
 ): Promise<void> {
   try {
-    await deleteDoc(doc(db, `stores/${store.id}/ingredients`, ingredient.id));
+    const batch = writeBatch(db);
+    batch.delete(doc(db, `stores/${store.id}/ingredients`, ingredient.id));
+    batch.delete(doc(db, `stores/${store.id}/pricingCostOverrides`, ingredient.id));
+    await batch.commit();
     await writeStoreAuditLog(store, currentUser, {
       tableName: 'ingredients',
       recordId: ingredient.id,
@@ -2045,6 +2141,11 @@ export async function resetStoreToOfficialSeedFs(
   const deleteOps: BatchOp[] = [
     ...collections.categories.map((c) => ({ type: 'delete' as const, path: `stores/${store.id}/categories`, id: c.id })),
     ...collections.ingredients.map((i) => ({ type: 'delete' as const, path: `stores/${store.id}/ingredients`, id: i.id })),
+    ...Object.keys(collections.pricingCostOverrides).map((id) => ({
+      type: 'delete' as const,
+      path: `stores/${store.id}/pricingCostOverrides`,
+      id,
+    })),
     ...collections.recipes.map((r) => ({ type: 'delete' as const, path: `stores/${store.id}/recipes`, id: r.id })),
     ...collections.products.map((p) => ({ type: 'delete' as const, path: `stores/${store.id}/products`, id: p.id })),
   ];
@@ -2121,6 +2222,11 @@ export async function restoreSnapshotFs(
   const deleteOps: BatchOp[] = [
     ...existing.categories.map((c) => ({ type: 'delete' as const, path: `stores/${store.id}/categories`, id: c.id })),
     ...existing.ingredients.map((i) => ({ type: 'delete' as const, path: `stores/${store.id}/ingredients`, id: i.id })),
+    ...Object.keys(existing.pricingCostOverrides).map((id) => ({
+      type: 'delete' as const,
+      path: `stores/${store.id}/pricingCostOverrides`,
+      id,
+    })),
     ...existing.recipes.map((r) => ({ type: 'delete' as const, path: `stores/${store.id}/recipes`, id: r.id })),
     ...existing.products.map((p) => ({ type: 'delete' as const, path: `stores/${store.id}/products`, id: p.id })),
   ];

@@ -48,7 +48,7 @@ export function exportComparativePdf(params: {
     autoTable(doc, {
       startY: y,
       head: [[
-        'Inflação Mês (MoM)',
+        'Variação vs. cotação anterior (%)',
         'Inflação 12M',
         'Insumos Ativos',
         'Acima do Limite',
@@ -163,19 +163,18 @@ export function exportFinancialExcel(params: {
   if (params.dashboard) {
     const k = params.dashboard.kpis;
     const summaryData = [
-      ['CustoBase — Relatório Financeiro de Insumos e CMV'],
+      ['CustoBase — Relatório de custos e inflação de insumos'],
       ['Unidade / Loja', params.storeName || 'Loja Matriz'],
       ['Gerado em', new Date().toLocaleString('pt-BR')],
       ['Competência Mais Recente', params.dashboard.latestMonth],
       [],
       ['Indicador', 'Valor'],
-      ['Inflação Mensal (MoM %)', k.momInflationPct],
+      ['Variação Mensal vs. mês anterior (%)', k.momInflationPct],
       ['Inflação Acumulada 12 Meses (%)', k.trailing12mInflationPct],
       ['Ingredientes Monitorados', k.trackedIngredients],
       ['Insumos Acima do Limite Mensal', k.outlierIngredientsCount],
       ['CMV Médio (%)', k.avgCmvPct],
       ['Margem Média (%)', k.avgMarginPct],
-      ['Lucro Bruto Mensal Estimado (R$)', k.monthlyGrossProfit],
       ['Produtos Abaixo da Meta', k.productsBelowMargin],
     ];
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(summaryData), 'Resumo Executivo');
@@ -194,7 +193,7 @@ export function exportFinancialExcel(params: {
     for (const m of params.months) {
       record[formatMonthShort(m)] = r.prices[m] ?? '';
     }
-    record['Variação Mensal (%)'] = r.status === 'sem_cotacao' ? '' : r.momPct;
+    record['Variação vs. cotação anterior (%)'] = r.status === 'sem_cotacao' ? '' : r.momPct;
     record['Inflação 12 Meses (%)'] = r.status === 'sem_cotacao' ? '' : r.trailing12mPct;
     return record;
   });
@@ -215,7 +214,6 @@ export function exportFinancialExcel(params: {
       'Margem Meta (%)': p.target_margin_pct,
       'Preço Sugerido (R$)': p.suggestedPrice > 0 ? p.suggestedPrice : '',
       'Volume Mensal': p.monthly_volume,
-      'Lucro Bruto Mensal (R$)': p.hasPrice ? p.monthlyProfit : '',
     }));
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(prodSheet), 'Resumo CMV');
 

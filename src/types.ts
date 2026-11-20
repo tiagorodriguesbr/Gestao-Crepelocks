@@ -78,6 +78,7 @@ export interface IngredientMatrixRow {
   base_cost: number | null;
   alert_threshold_pct: number;
   prices: Record<string, number>;
+  latestQuotedPrice: number | null;
   currentPrice: number | null;
   previousPrice: number;
   basePrice: number;
@@ -89,10 +90,9 @@ export interface IngredientMatrixRow {
 export interface MonthlySeriesPoint {
   yearMonth: string;
   label: string;
-  indexBase100: number;
+  priceIndex: number;
   momPct: number;
   accumPct: number;
-  basketSum: number;
 }
 
 export interface CategoryInflationStat {
@@ -225,9 +225,6 @@ export interface ProductDetail {
   baseMarginPct: number;
   marginDeltaPts: number;
   suggestedPrice: number;
-  monthlyRevenue: number;
-  monthlyCmv: number;
-  monthlyProfit: number;
   belowTarget: boolean;
   hasManualCostLatest: boolean;
   monthly: Record<string, ProductMonthCell>;
@@ -241,10 +238,9 @@ export interface CmvMonthlySeriesPoint {
   avgSellingPrice: number;
   avgCmvPct: number;
   avgMarginPct: number;
-  totalRevenue: number;
-  totalCmv: number;
-  grossProfit: number;
-  pricedCount: number;
+  costedCount: number;
+  priceCount: number;
+  cmvCount: number;
 }
 
 export interface InsightItem {
@@ -269,7 +265,6 @@ export interface DashboardPayload {
     outlierIngredientsCount: number;
     avgCmvPct: number;
     avgMarginPct: number;
-    monthlyGrossProfit: number;
     productsBelowMargin: number;
     pricedProductsCount: number;
   };
@@ -313,6 +308,7 @@ export interface StoreCollections {
   store: StoreDoc | null;
   categories: CategoryRow[];
   ingredients: FsIngredientDoc[];
+  pricingCostOverrides: Record<string, number>;
   recipes: FsRecipeDoc[];
   products: FsProductDoc[];
   auditLogs: AuditLogRow[];

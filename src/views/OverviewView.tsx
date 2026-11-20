@@ -68,6 +68,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
 
   const { kpis, monthlySeries, cmvMonthlySeries, byCategory, top12mRisers, insights, latestMonth } =
     dashboard;
+  const hasCmvData = (cmvMonthlySeries[cmvMonthlySeries.length - 1]?.cmvCount ?? 0) > 0;
 
   return (
     <div className="space-y-7">
@@ -118,7 +119,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
           <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            Inflação Mensal (MoM)
+            Variação mensal vs. mês anterior
           </p>
           <div className="mt-2 flex items-baseline gap-1.5">
             <span
@@ -139,7 +140,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             )}
           </div>
           <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-            Acumulado 12M:{' '}
+            Acumulado desde o mês-base:{' '}
             <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
               {formatPercentSigned(kpis.trailing12mInflationPct)}
             </span>
@@ -152,7 +153,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
           </p>
           <div className="mt-2 flex items-baseline gap-2">
             <span className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
-              {kpis.avgCmvPct.toFixed(1).replace('.', ',')}%
+              {hasCmvData ? `${kpis.avgCmvPct.toFixed(1).replace('.', ',')}%` : '—'}
             </span>
           </div>
           <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
@@ -162,7 +163,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
 
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
           <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            Margem Bruta Média
+            Margem calculada média
           </p>
           <div className="mt-2 flex items-baseline gap-2">
             <span
@@ -172,11 +173,13 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                   : 'text-emerald-700 dark:text-emerald-400'
               }`}
             >
-              {kpis.avgMarginPct.toFixed(1).replace('.', ',')}%
+              {hasCmvData ? `${kpis.avgMarginPct.toFixed(1).replace('.', ',')}%` : '—'}
             </span>
           </div>
           <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-            {kpis.productsBelowMargin > 0
+            {!hasCmvData
+              ? 'Cadastre custo e preço para calcular'
+              : kpis.productsBelowMargin > 0
               ? `${kpis.productsBelowMargin} abaixo da meta`
               : 'Todos dentro da meta'}
           </p>
@@ -184,15 +187,15 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
 
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
           <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            Lucro Bruto Mensal Est.
+            Insumos cotados
           </p>
           <div className="mt-2 flex items-baseline gap-2">
-            <span className="text-2xl font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
-              {formatCurrencyBRL(kpis.monthlyGrossProfit)}
+            <span className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+              {kpis.trackedIngredients - kpis.unpricedIngredients}
             </span>
           </div>
           <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-            Receita menos CMV na competência
+            de {kpis.trackedIngredients} ingredientes monitorados
           </p>
         </div>
 
@@ -223,16 +226,16 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
         </div>
       </div>
 
-      {/* Dual Chart Row: Cost Inflation 12M + CMV vs Margin 12M */}
+      {/* Dual Chart Row: Ingredient Price Change + CMV vs Margin */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6">
           <div className="flex items-start justify-between gap-3 mb-5">
             <div>
               <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Índice de Custos de Insumos (12 Meses)
+                Aumento médio dos preços dos insumos (%)
               </h2>
               <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                Base 100 em {monthlySeries[0]?.label || 'Dez/25'} — evolução ponderada da cesta
+                0% = mês-base ({monthlySeries[0]?.label || '—'}); cada insumo tem o mesmo peso na média
               </p>
             </div>
             <button
@@ -257,11 +260,12 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#64748b' }} axisLine={false} tickLine={false} />
                 <YAxis
                   domain={['auto', 'auto']}
+                  tickFormatter={(value) => `${value}%`}
                   tick={{ fontSize: 11, fill: '#64748b' }}
                   axisLine={false}
                   tickLine={false}
                 />
-                <ReferenceLine y={100} stroke="#64748b" strokeDasharray="4 4" strokeOpacity={0.5} />
+                <ReferenceLine y={0} stroke="#64748b" strokeDasharray="4 4" strokeOpacity={0.5} />
                 <Tooltip
                   contentStyle={{
                     borderRadius: '0.5rem',
@@ -270,11 +274,11 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                     backgroundColor: '#ffffff',
                     color: '#0f172a',
                   }}
-                  formatter={(value: unknown) => [Number(value).toFixed(2), 'Índice (Base 100)']}
+                  formatter={(value: unknown) => [`${Number(value).toFixed(2)}%`, 'Aumento desde o mês-base']}
                 />
                 <Area
                   type="monotone"
-                  dataKey="indexBase100"
+                  dataKey="accumPct"
                   stroke="#047857"
                   strokeWidth={2.2}
                   fill="url(#ovCostGrad)"
@@ -291,7 +295,7 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
                 Trajetória Mensal de CMV (%) vs Margem (%)
               </h2>
               <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                Consolidado da matriz de Receitas &amp; CMV nos últimos 12 meses
+                Consolidado do CMV nos últimos 12 meses; a margem usa preço cadastrado, não vendas realizadas.
               </p>
             </div>
             <button

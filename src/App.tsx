@@ -81,6 +81,7 @@ const EMPTY_STORE_DATA: StoreCollections = {
   store: null,
   categories: [],
   ingredients: [],
+  pricingCostOverrides: {},
   recipes: [],
   products: [],
   auditLogs: [],
@@ -341,10 +342,11 @@ function CustoBaseApp() {
     return computeDashboardPayload({
       categories: storeData.categories,
       ingredients: storeData.ingredients,
+      pricingCostOverrides: storeData.pricingCostOverrides,
       recipes: storeData.recipes,
       products: storeData.products,
     });
-  }, [activeStore, storeData.categories, storeData.ingredients, storeData.recipes, storeData.products]);
+  }, [activeStore, storeData.categories, storeData.ingredients, storeData.pricingCostOverrides, storeData.recipes, storeData.products]);
 
   const matrix = useMemo(
     () => computeIngredientMatrix(storeData.ingredients),
@@ -352,8 +354,13 @@ function CustoBaseApp() {
   );
 
   const recipesComputed = useMemo(
-    () => computeRecipesAndProducts(storeData.recipes, storeData.products, storeData.ingredients),
-    [storeData.recipes, storeData.products, storeData.ingredients],
+    () => computeRecipesAndProducts(
+      storeData.recipes,
+      storeData.products,
+      storeData.ingredients,
+      storeData.pricingCostOverrides,
+    ),
+    [storeData.recipes, storeData.products, storeData.ingredients, storeData.pricingCostOverrides],
   );
 
   // Sync quick quotation defaults
@@ -698,6 +705,7 @@ function CustoBaseApp() {
                   store={activeStore}
                   categories={storeData.categories}
                   ingredients={storeData.ingredients}
+                  pricingCostOverrides={storeData.pricingCostOverrides}
                   loading={storeLoading}
                   onNavigate={setActiveTab}
                   onExportPdf={(m, r) => handleExportPdf(m, r)}

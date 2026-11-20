@@ -7,6 +7,7 @@ import {
   Line,
   BarChart,
   Bar,
+  Cell,
   XAxis,
   YAxis,
   CartesianGrid,
@@ -15,7 +16,7 @@ import {
   Legend,
 } from 'recharts';
 import { ArrowRight } from 'lucide-react';
-import { formatCurrencyBRL, formatMonthShort } from '../lib/api';
+import { formatCurrencyBRL, formatMonthShort, formatPercentSigned } from '../lib/api';
 import { MENU_CATEGORY_NAMES } from '../lib/menuCatalog';
 import type {
   ActiveTab,
@@ -49,8 +50,13 @@ export const RecipesChartsView: React.FC<RecipesChartsViewProps> = ({
     return products.filter((p) => p.category === selectedCategory);
   }, [products, selectedCategory]);
 
+  const costedCategoryProducts = useMemo(
+    () => categoryProducts.filter((p) => Object.values(p.monthly).some((cell) => cell.hasCost)),
+    [categoryProducts],
+  );
+
   const pricedCategoryProducts = useMemo(
-    () => categoryProducts.filter((p) => p.hasPrice),
+    () => categoryProducts.filter((p) => p.hasPrice && p.hasCost),
     [categoryProducts],
   );
 
@@ -65,16 +71,12 @@ export const RecipesChartsView: React.FC<RecipesChartsViewProps> = ({
         const cell = selectedProduct.monthly[ym];
         const cost = cell?.effectiveCost ?? 0;
         const price = cell?.sellingPrice ?? selectedProduct.selling_price;
-        const vol = selectedProduct.monthly_volume;
         return {
           label: formatMonthShort(ym),
           cost,
           price,
           cmvPct: cell?.cmvPct ?? 0,
           marginPct: cell?.marginPct ?? 0,
-          revenue: Number((price * vol).toFixed(2)),
-          totalCmv: Number((cost * vol).toFixed(2)),
-          profit: Number(((price - cost) * vol).toFixed(2)),
         };
       });
     }
@@ -86,9 +88,6 @@ export const RecipesChartsView: React.FC<RecipesChartsViewProps> = ({
         price: pt.avgSellingPrice,
         cmvPct: pt.avgCmvPct,
         marginPct: pt.avgMarginPct,
-        revenue: pt.totalRevenue,
-        totalCmv: pt.totalCmv,
-        profit: pt.grossProfit,
       }));
     }
 
@@ -98,47 +97,60 @@ export const RecipesChartsView: React.FC<RecipesChartsViewProps> = ({
       let sumPrice = 0;
       let sumCmv = 0;
       let sumMargin = 0;
-      let rev = 0;
-      let cmvTot = 0;
-      let count = 0;
+      let costCount = 0;
+      let priceCount = 0;
+      let cmvCount = 0;
 
       for (const p of categoryProducts) {
         const cell = p.monthly[ym];
-        if (!cell || !cell.hasPrice) continue;
-        count++;
-        sumCost += cell.effectiveCost;
-        sumPrice += cell.sellingPrice;
-        sumCmv += cell.cmvPct;
-        sumMargin += cell.marginPct;
-        rev += cell.sellingPrice * p.monthly_volume;
-        cmvTot += cell.effectiveCost * p.monthly_volume;
+        if (!cell) continue;
+        if (cell.hasCost) {
+          costCount++;
+          sumCost += cell.effectiveCost;
+        }
+        if (cell.hasPrice) {
+          priceCount++;
+          sumPrice += cell.sellingPrice;
+        }
+        if (cell.hasCost && cell.hasPrice) {
+          cmvCount++;
+          sumCmv += cell.cmvPct;
+          sumMargin += cell.marginPct;
+        }
       }
 
-      if (count === 0) {
+      if (costCount === 0 && priceCount === 0) {
         return {
           label: formatMonthShort(ym),
           cost: 0,
           price: 0,
           cmvPct: 0,
           marginPct: 0,
-          revenue: 0,
-          totalCmv: 0,
-          profit: 0,
         };
       }
 
       return {
         label: formatMonthShort(ym),
-        cost: Number((sumCost / count).toFixed(2)),
-        price: Number((sumPrice / count).toFixed(2)),
-        cmvPct: Number((sumCmv / count).toFixed(2)),
-        marginPct: Number((sumMargin / count).toFixed(2)),
-        revenue: Number(rev.toFixed(2)),
-        totalCmv: Number(cmvTot.toFixed(2)),
-        profit: Number((rev - cmvTot).toFixed(2)),
+        cost: costCount > 0 ? Number((sumCost / costCount).toFixed(2)) : 0,
+        price: priceCount > 0 ? Number((sumPrice / priceCount).toFixed(2)) : 0,
+        cmvPct: cmvCount > 0 ? Number((sumCmv / cmvCount).toFixed(2)) : 0,
+        marginPct: cmvCount > 0 ? Number((sumMargin / cmvCount).toFixed(2)) : 0,
       };
     });
   }, [selectedProduct, selectedCategory, categoryProducts, cmvMonthlySeries, months]);
+
+  const costVariationSeries = useMemo(
+    () =>
+      activeSeries.map((point, index) => {
+        const previousCost = activeSeries[index - 1]?.cost ?? 0;
+        const costChangePct =
+          index > 0 && previousCost > 0 && point.cost > 0
+            ? Number((((point.cost - previousCost) / previousCost) * 100).toFixed(2))
+            : null;
+        return { ...point, costChangePct };
+      }),
+    [activeSeries],
+  );
 
   const marginComparisonData = useMemo(
     () =>
@@ -153,6 +165,29 @@ export const RecipesChartsView: React.FC<RecipesChartsViewProps> = ({
   );
 
   const latestPoint = activeSeries[activeSeries.length - 1];
+  const latestMonth = months[months.length - 1];
+  const latestCmvPoint = cmvMonthlySeries[cmvMonthlySeries.length - 1];
+  const hasPriceData = selectedProduct
+    ? selectedProduct.hasPrice
+    : selectedCategory === 'all'
+      ? (latestCmvPoint?.priceCount ?? 0) > 0
+      : categoryProducts.some((product) => product.monthly[latestMonth]?.hasPrice);
+  const hasCostHistory = selectedProduct
+    ? Object.values(selectedProduct.monthly).some((cell) => cell.hasCost)
+    : costedCategoryProducts.length > 0;
+  const hasCurrentCost = selectedProduct
+    ? selectedProduct.hasCost
+    : selectedCategory === 'all'
+      ? (latestCmvPoint?.costedCount ?? 0) > 0
+      : categoryProducts.some((product) => product.monthly[latestMonth]?.hasCost);
+  const hasCmvData = selectedProduct
+    ? Object.values(selectedProduct.monthly).some((cell) => cell.hasPrice && cell.hasCost)
+    : selectedCategory === 'all'
+      ? (latestCmvPoint?.cmvCount ?? 0) > 0
+      : categoryProducts.some((product) => {
+          const cell = product.monthly[latestMonth];
+          return cell?.hasPrice && cell.hasCost;
+        });
 
   if (loading) {
     return (
@@ -168,7 +203,7 @@ export const RecipesChartsView: React.FC<RecipesChartsViewProps> = ({
       <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
         <div>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            {store?.name || 'Loja'} · Curvas mensais da projeção de Receitas, Custo, Preço de Venda e CMV ({pricedCategoryProducts.length} cotados de {categoryProducts.length})
+            {store?.name || 'Loja'} · Evolução mensal de custos e CMV ({costedCategoryProducts.length} com custo de {categoryProducts.length}) — preços cadastrados são referências, não vendas realizadas.
           </p>
           <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
             Gráficos de Receitas &amp; CMV
@@ -220,14 +255,14 @@ export const RecipesChartsView: React.FC<RecipesChartsViewProps> = ({
         </div>
       </div>
 
-      {pricedCategoryProducts.length === 0 && !selectedProduct ? (
+      {costedCategoryProducts.length === 0 && !selectedProduct ? (
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-12 text-center space-y-2">
           <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
-            Nenhum item com preço de venda lançado em{' '}
+            Nenhum item com custo calculado em{' '}
             <strong>{selectedCategory === 'all' ? 'toda a loja' : selectedCategory}</strong> ainda.
           </p>
           <p className="text-xs text-slate-500">
-            Clique em <strong>Editar Projeção CMV</strong> para preencher custo e preço de venda nesta aba e liberar os gráficos automaticamente.
+            Vincule uma ficha técnica ou informe um custo manual para liberar os gráficos de custo.
           </p>
         </div>
       ) : (
@@ -239,26 +274,26 @@ export const RecipesChartsView: React.FC<RecipesChartsViewProps> = ({
                 {selectedProduct ? 'Custo Atual (un)' : 'Custo Médio (un)'}
               </p>
               <p className="mt-1.5 text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
-                {formatCurrencyBRL(latestPoint?.cost ?? 0)}
+                {hasCurrentCost ? formatCurrencyBRL(latestPoint?.cost ?? 0) : '—'}
               </p>
             </div>
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                {selectedProduct ? 'Preço de Venda (un)' : 'Preço Médio (un)'}
+                {selectedProduct ? 'Preço cadastrado (un)' : 'Preço médio cadastrado (un)'}
               </p>
               <p className="mt-1.5 text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-slate-100">
-                {formatCurrencyBRL(latestPoint?.price ?? 0)}
+                {hasPriceData ? formatCurrencyBRL(latestPoint?.price ?? 0) : '—'}
               </p>
             </div>
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
               <p className="text-xs text-slate-500 dark:text-slate-400">CMV Atual (%)</p>
               <p className="mt-1.5 text-2xl font-bold font-mono tabular-nums text-amber-700 dark:text-amber-400">
-                {(latestPoint?.cmvPct ?? 0).toFixed(1).replace('.', ',')}%
+                {hasCmvData ? `${(latestPoint?.cmvPct ?? 0).toFixed(1).replace('.', ',')}%` : '—'}
               </p>
             </div>
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Margem Bruta Atual (%)
+                Margem calculada (%)
               </p>
               <p
                 className={`mt-1.5 text-2xl font-bold font-mono tabular-nums ${
@@ -267,7 +302,7 @@ export const RecipesChartsView: React.FC<RecipesChartsViewProps> = ({
                     : 'text-emerald-700 dark:text-emerald-400'
                 }`}
               >
-                {(latestPoint?.marginPct ?? 0).toFixed(1).replace('.', ',')}%
+                {hasCmvData ? `${(latestPoint?.marginPct ?? 0).toFixed(1).replace('.', ',')}%` : '—'}
               </p>
             </div>
           </div>
@@ -277,7 +312,7 @@ export const RecipesChartsView: React.FC<RecipesChartsViewProps> = ({
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6">
               <div className="mb-4">
                 <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                  Custo Efetivo vs Preço de Venda (Mês a Mês)
+                  Custo Efetivo vs Preço cadastrado (Mês a Mês)
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
                   {selectedProduct ? selectedProduct.name : 'Média unitária do cardápio'} — valores em R$
@@ -314,27 +349,31 @@ export const RecipesChartsView: React.FC<RecipesChartsViewProps> = ({
                       }}
                       formatter={(value: unknown, key: unknown) => [
                         formatCurrencyBRL(Number(value)),
-                        key === 'price' ? 'Preço de Venda' : 'Custo do Mês',
+                        key === 'price' ? 'Preço cadastrado' : 'Custo do Mês',
                       ]}
                     />
                     <Legend
-                      formatter={(v) => (v === 'price' ? 'Preço de Venda' : 'Custo Efetivo')}
+                      formatter={(v) => (v === 'price' ? 'Preço cadastrado' : 'Custo Efetivo')}
                       wrapperStyle={{ fontSize: '11px' }}
                     />
-                    <Area
-                      type="monotone"
-                      dataKey="price"
-                      stroke="#047857"
-                      strokeWidth={2.2}
-                      fill="url(#priceGrad)"
-                    />
-                    <Area
-                      type="monotone"
-                      dataKey="cost"
-                      stroke="#dc2626"
-                      strokeWidth={2.2}
-                      fill="url(#costGrad)"
-                    />
+                    {hasPriceData && (
+                        <Area
+                          type="monotone"
+                          dataKey="price"
+                          stroke="#047857"
+                          strokeWidth={2.2}
+                          fill="url(#priceGrad)"
+                        />
+                    )}
+                    {hasCostHistory && (
+                      <Area
+                        type="monotone"
+                        dataKey="cost"
+                        stroke="#dc2626"
+                        strokeWidth={2.2}
+                        fill="url(#costGrad)"
+                      />
+                    )}
                   </AreaChart>
                 </ResponsiveContainer>
               </div>
@@ -343,82 +382,89 @@ export const RecipesChartsView: React.FC<RecipesChartsViewProps> = ({
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6">
               <div className="mb-4">
                 <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                  Evolução Percentual — CMV (%) vs Margem (%)
+                  Evolução Percentual — CMV (%) vs margem calculada (%)
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
                   {selectedProduct
                     ? `Linha tracejada indica meta de margem (${selectedProduct.target_margin_pct.toFixed(0)}%)`
-                    : 'Tendência percentual consolidada do cardápio'}
+                    : 'Tendência consolidada; margem calculada com os preços cadastrados.'}
                 </p>
               </div>
-              <div className="h-72 w-full">
-                <ResponsiveContainer width="100%" height="100%">
-                  <LineChart data={activeSeries} margin={{ top: 8, right: 12, left: -12, bottom: 0 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#94a3b8" strokeOpacity={0.22} />
-                    <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#64748b' }} axisLine={false} tickLine={false} />
-                    <YAxis
-                      domain={[0, 100]}
-                      tickFormatter={(v) => `${v}%`}
-                      tick={{ fontSize: 11, fill: '#64748b' }}
-                      axisLine={false}
-                      tickLine={false}
-                    />
-                    {selectedProduct && (
-                      <ReferenceLine
-                        y={selectedProduct.target_margin_pct}
-                        stroke="#047857"
-                        strokeDasharray="4 4"
-                        strokeOpacity={0.6}
+              {hasCmvData ? (
+                <div className="h-72 w-full">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <LineChart data={activeSeries} margin={{ top: 8, right: 12, left: -12, bottom: 0 }}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="#94a3b8" strokeOpacity={0.22} />
+                      <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#64748b' }} axisLine={false} tickLine={false} />
+                      <YAxis
+                        domain={[0, 100]}
+                        tickFormatter={(v) => `${v}%`}
+                        tick={{ fontSize: 11, fill: '#64748b' }}
+                        axisLine={false}
+                        tickLine={false}
                       />
-                    )}
-                    <Tooltip
-                      contentStyle={{
-                        borderRadius: '0.5rem',
-                        border: '1px solid #cbd5e1',
-                        fontSize: '12px',
-                        backgroundColor: '#ffffff',
-                        color: '#0f172a',
-                      }}
-                      formatter={(value: unknown, key: unknown) => [
-                        `${Number(value).toFixed(1).replace('.', ',')}%`,
-                        key === 'marginPct' ? 'Margem Bruta' : 'CMV',
-                      ]}
-                    />
-                    <Legend
-                      formatter={(v) => (v === 'marginPct' ? 'Margem Bruta (%)' : 'CMV (%)')}
-                      wrapperStyle={{ fontSize: '11px' }}
-                    />
-                    <Line
-                      type="monotone"
-                      dataKey="marginPct"
-                      stroke="#047857"
-                      strokeWidth={2.4}
-                      dot={{ r: 3 }}
-                    />
-                    <Line
-                      type="monotone"
-                      dataKey="cmvPct"
-                      stroke="#d97706"
-                      strokeWidth={2.4}
-                      dot={{ r: 3 }}
-                    />
-                  </LineChart>
-                </ResponsiveContainer>
-              </div>
+                      {selectedProduct && (
+                        <ReferenceLine
+                          y={selectedProduct.target_margin_pct}
+                          stroke="#047857"
+                          strokeDasharray="4 4"
+                          strokeOpacity={0.6}
+                        />
+                      )}
+                      <Tooltip
+                        contentStyle={{
+                          borderRadius: '0.5rem',
+                          border: '1px solid #cbd5e1',
+                          fontSize: '12px',
+                          backgroundColor: '#ffffff',
+                          color: '#0f172a',
+                        }}
+                        formatter={(value: unknown, key: unknown) => [
+                          `${Number(value).toFixed(1).replace('.', ',')}%`,
+                          key === 'marginPct' ? 'Margem calculada' : 'CMV',
+                        ]}
+                      />
+                      <Legend
+                        formatter={(v) => (v === 'marginPct' ? 'Margem calculada (%)' : 'CMV (%)')}
+                        wrapperStyle={{ fontSize: '11px' }}
+                      />
+                      <Line
+                        type="monotone"
+                        dataKey="marginPct"
+                        stroke="#047857"
+                        strokeWidth={2.4}
+                        dot={{ r: 3 }}
+                      />
+                      <Line
+                        type="monotone"
+                        dataKey="cmvPct"
+                        stroke="#d97706"
+                        strokeWidth={2.4}
+                        dot={{ r: 3 }}
+                      />
+                    </LineChart>
+                  </ResponsiveContainer>
+                </div>
+              ) : (
+                <div className="h-72 flex items-center justify-center rounded-lg border border-dashed border-slate-200 dark:border-slate-700 px-6 text-center text-sm text-slate-500 dark:text-slate-400">
+                  Cadastre um preço para calcular o CMV e a margem deste produto.
+                </div>
+              )}
             </div>
           </div>
 
-          {/* Row 2: Margin vs Target across Products + Monthly Gross Profit R$ */}
+          {/* Row 2: Margin vs Target across Products + Monthly Cost Variation */}
           <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6">
               <div className="mb-4">
                 <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                  Margem Atual vs Meta por Produto (%)
+                  Margem calculada vs meta por produto (%)
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                  Comparativo direto da rentabilidade de todos os itens na competência mais recente
+                  Margem baseada no preço cadastrado e no custo; não representa lucro de vendas realizadas.
                 </p>
               </div>
+              {pricedCategoryProducts.length > 0 ? (
               <div className="h-72 w-full">
                 <ResponsiveContainer width="100%" height="100%">
                   <BarChart data={marginComparisonData} margin={{ top: 8, right: 12, left: -12, bottom: 26 }}>
@@ -461,28 +507,35 @@ export const RecipesChartsView: React.FC<RecipesChartsViewProps> = ({
                   </BarChart>
                 </ResponsiveContainer>
               </div>
+              ) : (
+                <div className="h-72 flex items-center justify-center rounded-lg border border-dashed border-slate-200 dark:border-slate-700 px-6 text-center text-sm text-slate-500 dark:text-slate-400">
+                  Não há produtos com custo e preço cadastrados para comparar margens.
+                </div>
+              )}
             </div>
 
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6">
               <div className="mb-4">
                 <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                  Projeção Mensal — Lucro Bruto vs CMV Total (R$)
+                  Variação mensal do custo médio (%)
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                  Estimativa baseada no volume mensal cadastrado ({selectedProduct ? selectedProduct.name : 'todos os produtos'})
+                  Mudança do custo unitário em relação ao mês anterior; não depende de vendas ou volume cadastrado.
                 </p>
               </div>
+              {hasCostHistory ? (
               <div className="h-72 w-full">
                 <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={activeSeries} margin={{ top: 8, right: 12, left: 4, bottom: 0 }}>
+                  <BarChart data={costVariationSeries} margin={{ top: 8, right: 12, left: 4, bottom: 0 }}>
                     <CartesianGrid strokeDasharray="3 3" stroke="#94a3b8" strokeOpacity={0.22} />
                     <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#64748b' }} axisLine={false} tickLine={false} />
                     <YAxis
-                      tickFormatter={(v) => `R$${(Number(v) / 1000).toFixed(0)}k`}
+                      tickFormatter={(v) => `${v}%`}
                       tick={{ fontSize: 11, fill: '#64748b' }}
                       axisLine={false}
                       tickLine={false}
                     />
+                    <ReferenceLine y={0} stroke="#64748b" strokeOpacity={0.5} />
                     <Tooltip
                       contentStyle={{
                         borderRadius: '0.5rem',
@@ -491,20 +544,24 @@ export const RecipesChartsView: React.FC<RecipesChartsViewProps> = ({
                         backgroundColor: '#ffffff',
                         color: '#0f172a',
                       }}
-                      formatter={(value: unknown, key: unknown) => [
-                        formatCurrencyBRL(Number(value)),
-                        key === 'profit' ? 'Lucro Bruto' : 'CMV Total',
-                      ]}
+                      formatter={(value: unknown) => [formatPercentSigned(Number(value)), 'Variação do custo']}
                     />
-                    <Legend
-                      formatter={(v) => (v === 'profit' ? 'Lucro Bruto (R$)' : 'CMV Total (R$)')}
-                      wrapperStyle={{ fontSize: '11px' }}
-                    />
-                    <Bar dataKey="profit" stackId="rev" fill="#047857" radius={[0, 0, 0, 0]} />
-                    <Bar dataKey="totalCmv" stackId="rev" fill="#d97706" radius={[3, 3, 0, 0]} />
+                    <Bar dataKey="costChangePct" name="Variação do custo" radius={[4, 4, 0, 0]}>
+                      {costVariationSeries.map((entry, idx) => (
+                        <Cell
+                          key={idx}
+                          fill={entry.costChangePct !== null && entry.costChangePct > 0 ? '#dc2626' : '#047857'}
+                        />
+                      ))}
+                    </Bar>
                   </BarChart>
                 </ResponsiveContainer>
               </div>
+              ) : (
+                <div className="h-72 flex items-center justify-center rounded-lg border border-dashed border-slate-200 dark:border-slate-700 px-6 text-center text-sm text-slate-500 dark:text-slate-400">
+                  Não há histórico de custo calculado para este item.
+                </div>
+              )}
             </div>
           </div>
         </>

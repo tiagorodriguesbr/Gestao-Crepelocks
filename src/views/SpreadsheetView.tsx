@@ -11,6 +11,8 @@ import {
   Layers,
   CalendarPlus,
   BarChart3,
+  Pencil,
+  RotateCcw,
 } from 'lucide-react';
 import { formatCurrencyBRL, formatMonthShort, formatPercentSigned } from '../lib/api';
 import { computeIngredientMatrix } from '../lib/analytics';
@@ -18,6 +20,8 @@ import {
   addMonthColumnFs,
   createIngredientFs,
   deleteIngredientFs,
+  clearIngredientPricingCostOverrideFs,
+  saveIngredientPricingCostOverrideFs,
   upsertIngredientPriceFs,
 } from '../lib/firestoreStore';
 import { ConfirmDialog } from '../components/ConfirmDialog';
@@ -35,6 +39,7 @@ interface SpreadsheetViewProps {
   store: StoreDoc | null;
   categories: CategoryRow[];
   ingredients: FsIngredientDoc[];
+  pricingCostOverrides: Record<string, number>;
   loading: boolean;
   onNavigate: (tab: ActiveTab) => void;
   onExportPdf: (months: string[], rows: IngredientMatrixRow[]) => void;
@@ -55,6 +60,7 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
   store,
   categories,
   ingredients,
+  pricingCostOverrides,
   loading,
   onNavigate,
   onExportPdf,
@@ -71,6 +77,9 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
   const [editingCell, setEditingCell] = useState<{ ingId: string; ym: string } | null>(null);
   const [editValue, setEditValue] = useState('');
   const [savingCell, setSavingCell] = useState(false);
+  const [editingPricingCostId, setEditingPricingCostId] = useState<string | null>(null);
+  const [pricingCostDraft, setPricingCostDraft] = useState('');
+  const [savingPricingCost, setSavingPricingCost] = useState(false);
 
   const [showNewIng, setShowNewIng] = useState(false);
   const [newIng, setNewIng] = useState({
@@ -138,6 +147,50 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
       onNotify((err as Error).message, 'error');
     } finally {
       setSavingCell(false);
+    }
+  };
+
+  const startPricingCostEdit = (row: IngredientMatrixRow) => {
+    setEditingPricingCostId(row.id);
+    const value = pricingCostOverrides[row.id] ?? row.latestQuotedPrice;
+    setPricingCostDraft(value === null ? '' : String(value));
+  };
+
+  const commitPricingCostEdit = async () => {
+    if (!editingPricingCostId || !store) return;
+    const ingredient = ingDocMap.get(editingPricingCostId);
+    if (!ingredient) return;
+    const numeric = Number(pricingCostDraft.replace(',', '.'));
+    if (!(numeric > 0) || !Number.isFinite(numeric)) {
+      onNotify('Informe um custo positivo para precificação.', 'error');
+      return;
+    }
+
+    setSavingPricingCost(true);
+    try {
+      await saveIngredientPricingCostOverrideFs(store, user, ingredient, numeric);
+      setEditingPricingCostId(null);
+      onNotify('Custo usado na precificação salvo sem alterar as cotações mensais.', 'info');
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    } finally {
+      setSavingPricingCost(false);
+    }
+  };
+
+  const handleClearPricingCostOverride = async (ingredientId: string) => {
+    if (!store) return;
+    const ingredient = ingDocMap.get(ingredientId);
+    if (!ingredient) return;
+
+    setSavingPricingCost(true);
+    try {
+      await clearIngredientPricingCostOverrideFs(store, user, ingredient);
+      onNotify('Override removido. A precificação voltou à cotação automática mais recente.', 'info');
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    } finally {
+      setSavingPricingCost(false);
     }
   };
 
@@ -243,10 +296,72 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
       </td>
       <td className="py-2.5 px-2.5 font-mono text-slate-500 dark:text-slate-400">{row.unit}</td>
       <td className="py-2.5 px-2.5 text-right font-mono tabular-nums font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
-        {row.base_cost !== null ? (
-          formatCurrencyBRL(row.base_cost)
+        {editingPricingCostId === row.id ? (
+          <div className="inline-flex items-center gap-1 justify-end">
+            <input
+              type="text"
+              autoFocus
+              value={pricingCostDraft}
+              onChange={(e) => setPricingCostDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void commitPricingCostEdit();
+                if (e.key === 'Escape') setEditingPricingCostId(null);
+              }}
+              aria-label={`Custo usado na precificação para ${row.name}`}
+              className="w-24 rounded border border-emerald-600 bg-white dark:bg-slate-950 px-1.5 py-1 text-right text-xs font-mono text-slate-900 dark:text-slate-100 focus:outline-none"
+            />
+            <button
+              type="button"
+              disabled={savingPricingCost}
+              onClick={() => void commitPricingCostEdit()}
+              aria-label="Salvar custo de precificação"
+              className="p-1 text-emerald-700 hover:bg-emerald-50 dark:text-emerald-400 dark:hover:bg-emerald-950 rounded"
+            >
+              <Check className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setEditingPricingCostId(null)}
+              aria-label="Cancelar edição do custo"
+              className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 rounded"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
         ) : (
-          <span className="text-slate-400 dark:text-slate-500 font-normal">—</span>
+          <div className="inline-flex items-center justify-end gap-1">
+            <span className={pricingCostOverrides[row.id] !== undefined ? 'text-emerald-800 dark:text-emerald-300' : ''}>
+              {pricingCostOverrides[row.id] !== undefined || row.latestQuotedPrice !== null
+                ? formatCurrencyBRL(pricingCostOverrides[row.id] ?? row.latestQuotedPrice ?? 0)
+                : '—'}
+            </span>
+            <button
+              type="button"
+              disabled={!store || loading || savingPricingCost}
+              onClick={() => startPricingCostEdit(row)}
+              title={
+                pricingCostOverrides[row.id] !== undefined
+                  ? 'Editar custo manual de precificação'
+                  : 'Definir custo manual; por padrão é usada a cotação mais recente'
+              }
+              aria-label={`Editar custo usado na precificação de ${row.name}`}
+              className="p-1 text-slate-400 hover:text-emerald-700 dark:hover:text-emerald-400 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <Pencil className="w-3 h-3" />
+            </button>
+            {pricingCostOverrides[row.id] !== undefined && (
+              <button
+                type="button"
+                disabled={!store || loading || savingPricingCost}
+                onClick={() => void handleClearPricingCostOverride(row.id)}
+                title="Limpar override e voltar à cotação automática mais recente"
+                aria-label={`Limpar custo manual de ${row.name}`}
+                className="p-1 text-slate-400 hover:text-amber-700 dark:hover:text-amber-400 disabled:opacity-40"
+              >
+                <RotateCcw className="w-3 h-3" />
+              </button>
+            )}
+          </div>
         )}
       </td>
       {visibleColumns.map((ym) => {
@@ -514,7 +629,7 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
               <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 text-[11px] font-medium text-slate-500 dark:text-slate-400">
                 <th className="py-3 pl-5 pr-3 min-w-[220px]">Ingrediente</th>
                 <th className="py-3 px-2.5">Un.</th>
-                <th className="py-3 px-2.5 text-right whitespace-nowrap">Custo Base</th>
+                <th className="py-3 px-2.5 text-right whitespace-nowrap">Custo usado na precificação</th>
                 {visibleColumns.map((ym) => (
                   <th key={ym} className="py-3 px-2.5 text-right font-mono whitespace-nowrap">
                     {formatMonthShort(ym)}
@@ -657,7 +772,7 @@ export const SpreadsheetView: React.FC<SpreadsheetViewProps> = ({
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Custo Base (opcional)
+                    Cotação inicial (opcional)
                   </label>
                   <input
                     type="number"

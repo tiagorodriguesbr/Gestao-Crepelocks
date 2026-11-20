@@ -67,10 +67,6 @@ export function computeIngredientMatrix(
   const activeMonths = allMonths.filter((m) => m >= start && m <= end);
   const months = activeMonths.length > 0 ? activeMonths : allMonths;
 
-  const latestMonth = months[months.length - 1];
-  const prevMonth = months.length >= 2 ? months[months.length - 2] : months[0];
-  const firstMonth = months[0];
-
   const q = filters?.search?.trim().toLowerCase() || '';
 
   const filtered = ingredients
@@ -105,11 +101,16 @@ export function computeIngredientMatrix(
     }
     const orderedKeys = Object.keys(filteredPrices).sort();
     const hasQuotes = orderedKeys.length > 0;
-    const currentPrice = hasQuotes
-      ? (filteredPrices[latestMonth] ?? filteredPrices[orderedKeys[orderedKeys.length - 1]])
-      : null;
-    const previousPrice = hasQuotes ? (filteredPrices[prevMonth] ?? currentPrice ?? 0) : 0;
-    const basePrice = hasQuotes ? (filteredPrices[firstMonth] ?? currentPrice ?? 0) : 0;
+    const latestQuotedMonth = Object.keys(ing.prices || {})
+      .filter((ym) => Number(ing.prices[ym]) > 0)
+      .sort()
+      .pop();
+    const currentQuoteMonth = orderedKeys[orderedKeys.length - 1];
+    const previousQuoteMonth = orderedKeys[orderedKeys.length - 2];
+    const baseQuoteMonth = orderedKeys[0];
+    const currentPrice = hasQuotes ? filteredPrices[currentQuoteMonth] : null;
+    const previousPrice = previousQuoteMonth ? filteredPrices[previousQuoteMonth] : currentPrice ?? 0;
+    const basePrice = hasQuotes ? filteredPrices[baseQuoteMonth] : 0;
 
     const momPct =
       currentPrice !== null && previousPrice > 0
@@ -145,6 +146,11 @@ export function computeIngredientMatrix(
       base_cost: ing.baseCost !== null && ing.baseCost !== undefined ? Number(ing.baseCost) : null,
       alert_threshold_pct: threshold,
       prices: filteredPrices,
+      latestQuotedPrice: latestQuotedMonth
+        ? Number(ing.prices[latestQuotedMonth])
+        : ing.baseCost !== null && ing.baseCost !== undefined
+          ? Number(ing.baseCost)
+          : null,
       currentPrice,
       previousPrice,
       basePrice,
@@ -177,8 +183,9 @@ function computeRecipeItemUnitCost(
   it: FsRecipeDoc['items'][number],
   ing: FsIngredientDoc | undefined,
   ym: string,
+  pricingCostOverride?: number,
 ): number {
-  const monthPrice = ing ? getIngredientPriceForMonth(ing, ym) : 0;
+  const monthPrice = pricingCostOverride ?? (ing ? getIngredientPriceForMonth(ing, ym) : 0);
 
   if (typeof it.unitCostRef === 'number' && Number.isFinite(it.unitCostRef) && it.unitCostRef >= 0) {
     if (
@@ -190,7 +197,7 @@ function computeRecipeItemUnitCost(
     ) {
       return it.unitCostRef * (monthPrice / it.refBasePrice);
     }
-    return it.unitCostRef;
+    if (pricingCostOverride === undefined || !ing) return it.unitCostRef;
   }
 
   if (ing && monthPrice > 0) {
@@ -212,6 +219,7 @@ export function computeRecipesAndProducts(
   recipes: FsRecipeDoc[],
   products: FsProductDoc[],
   ingredients: FsIngredientDoc[],
+  pricingCostOverrides: Record<string, number> = {},
 ): {
   months: string[];
   recipes: RecipeDetail[];
@@ -251,7 +259,10 @@ export function computeRecipesAndProducts(
         let sumIng = 0;
         for (const it of r.items || []) {
           const ing = it.ingredientId ? ingById.get(it.ingredientId) : undefined;
-          const unitCost = computeRecipeItemUnitCost(it, ing, ym);
+          const override = ym === latestMonth && ing
+            ? pricingCostOverrides[ing.id]
+            : undefined;
+          const unitCost = computeRecipeItemUnitCost(it, ing, ym, override);
           const effectiveQty = Number(it.quantity) / Math.max(0.01, 1 - Number(it.lossFactorPct || 0) / 100);
           sumIng += effectiveQty * unitCost;
         }
@@ -262,7 +273,12 @@ export function computeRecipesAndProducts(
 
       const items = (r.items || []).map((it, idx) => {
         const ing = it.ingredientId ? ingById.get(it.ingredientId) : undefined;
-        const curUnit = computeRecipeItemUnitCost(it, ing, latestMonth);
+        const curUnit = computeRecipeItemUnitCost(
+          it,
+          ing,
+          latestMonth,
+          ing ? pricingCostOverrides[ing.id] : undefined,
+        );
         const oldUnit = computeRecipeItemUnitCost(it, ing, baseMonth);
         const effectiveQty = Number(it.quantity) / Math.max(0.01, 1 - Number(it.lossFactorPct || 0) / 100);
         const itemUnit = it.unit || ing?.unit || 'g';
@@ -362,8 +378,8 @@ export function computeRecipesAndProducts(
         const hasPrice = sellPrice > 0;
 
         const cmvPct = hasPrice && hasCost ? Number(((effectiveCost / sellPrice) * 100).toFixed(2)) : 0;
-        const marginValue = hasPrice ? Number((sellPrice - effectiveCost).toFixed(2)) : 0;
-        const marginPct = hasPrice
+        const marginValue = hasPrice && hasCost ? Number((sellPrice - effectiveCost).toFixed(2)) : 0;
+        const marginPct = hasPrice && hasCost
           ? Number((((sellPrice - effectiveCost) / sellPrice) * 100).toFixed(2))
           : 0;
 
@@ -397,10 +413,6 @@ export function computeRecipesAndProducts(
       const suggestedPrice = hasCost
         ? Number((totalCmv / Math.max(0.05, 1 - targetMargin / 100)).toFixed(2))
         : 0;
-      const monthlyRevenue = hasPrice ? Number((sellingPrice * volume).toFixed(2)) : 0;
-      const monthlyCmv = hasCost ? Number((totalCmv * volume).toFixed(2)) : 0;
-      const monthlyProfit = hasPrice ? Number((monthlyRevenue - monthlyCmv).toFixed(2)) : 0;
-
       return {
         id: p.id,
         sku: p.sku,
@@ -423,9 +435,6 @@ export function computeRecipesAndProducts(
         baseMarginPct,
         marginDeltaPts,
         suggestedPrice,
-        monthlyRevenue,
-        monthlyCmv,
-        monthlyProfit,
         belowTarget: hasPrice && hasCost && grossMarginPct < targetMargin,
         hasManualCostLatest: Boolean(latestCell?.isManualCost),
         monthly,
@@ -439,23 +448,29 @@ export function computeRecipesAndProducts(
     let sumPrice = 0;
     let sumCmvPct = 0;
     let sumMarginPct = 0;
-    let totalRevenue = 0;
-    let totalCmv = 0;
-    let pricedCount = 0;
+    let costedCount = 0;
+    let priceCount = 0;
+    let cmvCount = 0;
 
     for (const p of enrichedProducts) {
       const cell = p.monthly[ym];
-      if (!cell || !cell.hasPrice) continue;
-      pricedCount++;
-      sumCost += cell.effectiveCost;
-      sumPrice += cell.sellingPrice;
-      sumCmvPct += cell.cmvPct;
-      sumMarginPct += cell.marginPct;
-      totalRevenue += cell.sellingPrice * p.monthly_volume;
-      totalCmv += cell.effectiveCost * p.monthly_volume;
+      if (!cell) continue;
+      if (cell.hasCost) {
+        costedCount++;
+        sumCost += cell.effectiveCost;
+      }
+      if (cell.hasPrice) {
+        priceCount++;
+        sumPrice += cell.sellingPrice;
+      }
+      if (cell.hasPrice && cell.hasCost) {
+        cmvCount++;
+        sumCmvPct += cell.cmvPct;
+        sumMarginPct += cell.marginPct;
+      }
     }
 
-    if (pricedCount === 0) {
+    if (costedCount === 0 && priceCount === 0) {
       return {
         yearMonth: ym,
         label: shortLabel(ym),
@@ -463,24 +478,22 @@ export function computeRecipesAndProducts(
         avgSellingPrice: 0,
         avgCmvPct: 0,
         avgMarginPct: 0,
-        totalRevenue: 0,
-        totalCmv: 0,
-        grossProfit: 0,
-        pricedCount: 0,
+        costedCount: 0,
+        priceCount: 0,
+        cmvCount: 0,
       };
     }
 
     return {
       yearMonth: ym,
       label: shortLabel(ym),
-      avgCost: Number((sumCost / pricedCount).toFixed(2)),
-      avgSellingPrice: Number((sumPrice / pricedCount).toFixed(2)),
-      avgCmvPct: Number((sumCmvPct / pricedCount).toFixed(2)),
-      avgMarginPct: Number((sumMarginPct / pricedCount).toFixed(2)),
-      totalRevenue: Number(totalRevenue.toFixed(2)),
-      totalCmv: Number(totalCmv.toFixed(2)),
-      grossProfit: Number((totalRevenue - totalCmv).toFixed(2)),
-      pricedCount,
+      avgCost: costedCount > 0 ? Number((sumCost / costedCount).toFixed(2)) : 0,
+      avgSellingPrice: priceCount > 0 ? Number((sumPrice / priceCount).toFixed(2)) : 0,
+      avgCmvPct: cmvCount > 0 ? Number((sumCmvPct / cmvCount).toFixed(2)) : 0,
+      avgMarginPct: cmvCount > 0 ? Number((sumMarginPct / cmvCount).toFixed(2)) : 0,
+      costedCount,
+      priceCount,
+      cmvCount,
     };
   });
 
@@ -580,15 +593,15 @@ export function computeInsights(params: {
     });
   }
 
-  const unpricedProducts = products.filter((p) => !p.hasPrice);
+  const unpricedProducts = products.filter((p) => !p.hasPrice || !p.hasCost);
   if (unpricedProducts.length > 0) {
     insights.push({
       id: 'unpriced_products',
       kind: 'unpriced',
       severity: 'info',
-      title: `${unpricedProducts.length} produtos do cardápio aguardam precificação`,
-      metricLabel: `${products.length - unpricedProducts.length}/${products.length} cotados`,
-      detail: `Preencha custo e preço de venda por aba em Receitas e CMV para expandir a cobertura dos gráficos de CMV e margem.`,
+      title: `${unpricedProducts.length} produtos sem custo ou preço completo`,
+      metricLabel: `${products.length - unpricedProducts.length}/${products.length} com custo e preço`,
+      detail: `Vincule uma ficha técnica ou informe um custo manual e cadastre o preço para calcular CMV e margem.`,
       targetTab: 'recipes',
     });
   }
@@ -596,47 +609,92 @@ export function computeInsights(params: {
   return insights;
 }
 
+export function getIngredientMovementsForMonth(
+  rows: IngredientMatrixRow[],
+  months: string[],
+  month: string,
+): Array<{ id: string; name: string; momPct: number }> {
+  const monthIndex = months.indexOf(month);
+  if (monthIndex < 0) return [];
+
+  const movements: Array<{ id: string; name: string; momPct: number }> = [];
+  for (const row of rows) {
+    const currentPrice = row.prices[month];
+    if (!(currentPrice > 0)) continue;
+
+    let previousPrice = 0;
+    for (let index = monthIndex - 1; index >= 0; index--) {
+      const price = row.prices[months[index]];
+      if (price > 0) {
+        previousPrice = price;
+        break;
+      }
+    }
+    if (!(previousPrice > 0)) continue;
+
+    const momPct = Number((((currentPrice - previousPrice) / previousPrice) * 100).toFixed(2));
+    if (momPct !== 0) movements.push({ id: row.id, name: row.name, momPct });
+  }
+
+  return movements;
+}
+
 export function computeDashboardPayload(params: {
   categories: CategoryRow[];
   ingredients: FsIngredientDoc[];
+  pricingCostOverrides?: Record<string, number>;
   recipes: FsRecipeDoc[];
   products: FsProductDoc[];
 }): DashboardPayload {
   const { months, rows } = computeIngredientMatrix(params.ingredients);
   const sortedCats = [...params.categories].sort((a, b) => a.sort_order - b.sort_order);
 
-  const monthlySeries: MonthlySeriesPoint[] = months.map((m, idx) => {
-    let sumCurrent = 0;
-    let sumBase = 0;
-    let sumPrev = 0;
-    const prevM = idx > 0 ? months[idx - 1] : m;
-    for (const r of rows) {
-      const cur = r.prices[m];
-      const base = r.prices[months[0]];
-      const prev = r.prices[prevM];
-      if (cur && base) {
-        sumCurrent += cur;
-        sumBase += base;
-      }
-      if (cur && prev) sumPrev += prev;
+  const firstQuotedIndex = months.findIndex((month) =>
+    rows.some((row) => (row.prices[month] || 0) > 0),
+  );
+  const baseIndex = firstQuotedIndex >= 0 ? firstQuotedIndex : 0;
+  const baseMonth = months[baseIndex];
+  const baseRows = rows.filter((row) => (row.prices[baseMonth] || 0) > 0);
+  const seriesMonths = months.slice(baseIndex);
+  const priceAtOrBefore = (row: IngredientMatrixRow, monthIndex: number): number => {
+    for (let idx = monthIndex; idx >= baseIndex; idx--) {
+      const price = row.prices[months[idx]];
+      if (price > 0) return price;
     }
-    const indexBase100 = sumBase > 0 ? Number(((sumCurrent / sumBase) * 100).toFixed(2)) : 100;
-    const momPct = idx > 0 && sumPrev > 0 ? Number((((sumCurrent - sumPrev) / sumPrev) * 100).toFixed(2)) : 0;
-    const accumPct = Number((indexBase100 - 100).toFixed(2));
+    return 0;
+  };
+  const priceIndexAt = (monthIndex: number): number => {
+    if (baseRows.length === 0) return 100;
+    const averageRelativePrice = baseRows.reduce((sum, row) => {
+      const basePrice = row.prices[baseMonth];
+      return sum + priceAtOrBefore(row, monthIndex) / basePrice;
+    }, 0) / baseRows.length;
+    return Number((averageRelativePrice * 100).toFixed(2));
+  };
+
+  const monthlySeries: MonthlySeriesPoint[] = seriesMonths.map((m, seriesIndex) => {
+    const monthIndex = baseIndex + seriesIndex;
+    const priceIndex = priceIndexAt(monthIndex);
+    const previousPriceIndex =
+      monthIndex > baseIndex ? priceIndexAt(monthIndex - 1) : priceIndex;
+    const momPct =
+      monthIndex > baseIndex && previousPriceIndex > 0
+        ? Number((((priceIndex - previousPriceIndex) / previousPriceIndex) * 100).toFixed(2))
+        : 0;
+    const accumPct = Number((priceIndex - 100).toFixed(2));
     return {
       yearMonth: m,
       label: shortLabel(m),
-      indexBase100,
+      priceIndex,
       momPct,
       accumPct,
-      basketSum: Number(sumCurrent.toFixed(2)),
     };
   });
 
   const latestPoint = monthlySeries[monthlySeries.length - 1] || {
     momPct: 0,
     accumPct: 0,
-    indexBase100: 100,
+    priceIndex: 100,
     label: '',
   };
 
@@ -666,7 +724,10 @@ export function computeDashboardPayload(params: {
   });
 
   const quotedRows = rows.filter((r) => r.currentPrice !== null);
-  const topRisers = [...quotedRows].sort((a, b) => b.momPct - a.momPct).slice(0, 8);
+  const topRisers = [...quotedRows]
+    .filter((r) => r.momPct > 0)
+    .sort((a, b) => b.momPct - a.momPct)
+    .slice(0, 8);
   const top12mRisers = [...quotedRows].sort((a, b) => b.trailing12mPct - a.trailing12mPct).slice(0, 8);
   const topDrops = [...quotedRows]
     .filter((r) => r.momPct < 0)
@@ -680,14 +741,14 @@ export function computeDashboardPayload(params: {
     params.recipes,
     params.products,
     params.ingredients,
+    params.pricingCostOverrides,
   );
 
   const latestCmvPoint = cmvMonthlySeries[cmvMonthlySeries.length - 1];
   const avgCmvPct = latestCmvPoint?.avgCmvPct ?? 0;
   const avgMarginPct = latestCmvPoint?.avgMarginPct ?? 0;
-  const monthlyGrossProfit = latestCmvPoint?.grossProfit ?? 0;
   const productsBelowMargin = computedProducts.filter((p) => p.belowTarget).length;
-  const pricedProductsCount = computedProducts.filter((p) => p.hasPrice).length;
+  const pricedProductsCount = computedProducts.filter((p) => p.hasPrice && p.hasCost).length;
   const unpricedIngredients = rows.filter((r) => r.status === 'sem_cotacao').length;
 
   const insights = computeInsights({
@@ -707,7 +768,6 @@ export function computeDashboardPayload(params: {
       outlierIngredientsCount: outliers.length,
       avgCmvPct,
       avgMarginPct,
-      monthlyGrossProfit,
       productsBelowMargin,
       pricedProductsCount,
     },

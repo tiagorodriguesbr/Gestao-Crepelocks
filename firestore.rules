@@ -205,6 +205,23 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidPricingCostOverride(data) {
+      return data.keys().hasAll([
+          'id', 'storeId', 'ingredientId', 'unitPrice', 'ownerId', 'memberIds', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'storeId', 'ingredientId', 'unitPrice', 'ownerId', 'memberIds', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.storeId) &&
+        isValidId(data.ingredientId) &&
+        data.id == data.ingredientId &&
+        isPositiveNumber(data.unitPrice) &&
+        isValidId(data.ownerId) &&
+        isValidMemberList(data.memberIds) &&
+        data.updatedAt is timestamp;
+    }
+
     function isValidRecipe(data) {
       return data.keys().hasAll([
           'id', 'storeId', 'name', 'category', 'yieldPortions', 'prepMinutes',
@@ -467,7 +484,36 @@ service cloud.firestore {
         allow delete: if isValidId(storeId) && isValidId(ingredientId) && isStoreMember(storeId);
       }
 
-      // 3c. Store Recipes
+      // 3c. Store Ingredient Pricing Cost Overrides
+      match /pricingCostOverrides/{ingredientId} {
+        allow get: if isValidId(storeId) && isValidId(ingredientId) && isStoreMember(storeId);
+        allow list: if isValidId(storeId) && isAuthorizedSession() && (
+          resource.data.ownerId == request.auth.uid ||
+          request.auth.uid in resource.data.memberIds ||
+          isAdminOrMaster()
+        );
+        allow create: if isValidId(storeId) && isValidId(ingredientId) &&
+          isAuthorizedSession() && isValidPricingCostOverride(incoming()) &&
+          incoming().id == ingredientId &&
+          incoming().storeId == storeId &&
+          incoming().ingredientId == ingredientId &&
+          incoming().updatedAt == request.time &&
+          isValidStoreOwnerId(storeId, incoming().ownerId) &&
+          request.auth.uid in incoming().memberIds &&
+          isStoreMember(storeId);
+        allow update: if isValidId(storeId) && isValidId(ingredientId) &&
+          isAuthorizedSession() && isValidPricingCostOverride(incoming()) &&
+          incoming().id == existing().id &&
+          incoming().storeId == existing().storeId &&
+          incoming().ingredientId == existing().ingredientId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['unitPrice', 'updatedAt']) &&
+          isStoreMember(storeId);
+        allow delete: if isValidId(storeId) && isValidId(ingredientId) && isStoreMember(storeId);
+      }
+
+      // 3d. Store Recipes
       match /recipes/{recipeId} {
         allow get: if isValidId(storeId) && isValidId(recipeId) && isAuthorizedSession() && (
           existing().ownerId == request.auth.uid ||
@@ -505,7 +551,7 @@ service cloud.firestore {
         allow delete: if isValidId(storeId) && isValidId(recipeId) && isStoreMember(storeId);
       }
 
-      // 3d. Store Products (Month-by-Month Cost & Selling Price CMV Projections)
+      // 3e. Store Products (Month-by-Month Cost & Selling Price CMV Projections)
       match /products/{productId} {
         allow get: if isValidId(storeId) && isValidId(productId) && isAuthorizedSession() && (
           existing().ownerId == request.auth.uid ||
@@ -545,7 +591,7 @@ service cloud.firestore {
         allow delete: if isValidId(storeId) && isValidId(productId) && isStoreMember(storeId);
       }
 
-      // 3e. Store Immutable Activity Logs
+      // 3f. Store Immutable Activity Logs
       match /auditLogs/{logId} {
         allow get: if isValidId(storeId) && isValidId(logId) && isAuthorizedSession() && (
           existing().ownerId == request.auth.uid ||
@@ -569,7 +615,7 @@ service cloud.firestore {
         allow delete: if isValidId(storeId) && isValidId(logId) && isMaster();
       }
 
-      // 3f. Store Backup History
+      // 3g. Store Backup History
       match /backupHistory/{backupId} {
         allow get: if isValidId(storeId) && isValidId(backupId) && isAuthorizedSession() && (
           existing().ownerId == request.auth.uid ||
