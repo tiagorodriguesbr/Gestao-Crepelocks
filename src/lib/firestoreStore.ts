@@ -16,9 +16,15 @@ import {
 } from 'firebase/firestore';
 import {
   createUserWithEmailAndPassword,
+  EmailAuthProvider,
+  GoogleAuthProvider,
+  linkWithCredential,
+  reauthenticateWithCredential,
+  reauthenticateWithPopup,
   sendEmailVerification,
   sendPasswordResetEmail,
   signOut,
+  updatePassword,
   updateProfile,
   type User,
 } from 'firebase/auth';
@@ -702,12 +708,9 @@ export function subscribeNetworkMeta(
     ),
   );
 
-  const isBootstrapped =
-    currentUser.email.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
-  const qUsers = isBootstrapped
-    ? collection(db, 'users')
-    : currentUser.role === 'admin_master'
-      ? query(collection(db, 'users'), where('workspaceOwnerId', '==', currentUser.uid))
+  const qUsers =
+    currentUser.role === 'admin_master'
+      ? collection(db, 'users')
       : query(collection(db, 'users'), where('uid', '==', currentUser.uid));
 
   unsubs.push(
@@ -2764,7 +2767,13 @@ async function syncStoreMembershipFs(
   ];
 
   const f = where('memberIds', 'array-contains', currentMaster.uid);
-  const updatableSubCols = ['categories', 'ingredients', 'recipes', 'products'];
+  const updatableSubCols = [
+    'categories',
+    'ingredients',
+    'pricingCostOverrides',
+    'recipes',
+    'products',
+  ];
   for (const sub of updatableSubCols) {
     const snap = await getDocs(query(collection(db, `stores/${store.id}/${sub}`), f));
     for (const d of snap.docs) {
@@ -3054,3 +3063,71 @@ export async function updateUserAccessFs(
 export async function sendUserPasswordResetFs(email: string): Promise<void> {
   await sendPasswordResetEmail(auth, email.trim().toLowerCase());
 }
+
+export function getCurrentAuthProviders(): { hasGoogle: boolean; hasPassword: boolean } {
+  const providers = auth.currentUser?.providerData.map((p) => p.providerId) || [];
+  return {
+    hasGoogle: providers.includes('google.com'),
+    hasPassword: providers.includes('password'),
+  };
+}
+
+export async function linkOrUpdateOwnPasswordFs(params: {
+  currentPassword?: string;
+  newPassword: string;
+}): Promise<'linked' | 'updated'> {
+  const fbUser = auth.currentUser;
+  if (!fbUser || !fbUser.email) {
+    throw new Error('Nenhuma sessão autenticada encontrada.');
+  }
+  const cleanPass = params.newPassword;
+  if (!cleanPass || cleanPass.length < 6) {
+    throw new Error('A nova senha deve ter no mínimo 6 caracteres.');
+  }
+
+  const hasPassword = fbUser.providerData.some((p) => p.providerId === 'password');
+
+  if (!hasPassword) {
+    const cred = EmailAuthProvider.credential(fbUser.email, cleanPass);
+    try {
+      await linkWithCredential(fbUser, cred);
+    } catch (err) {
+      const code = (err as { code?: string }).code || '';
+      if (code === 'auth/requires-recent-login') {
+        const provider = new GoogleAuthProvider();
+        provider.setCustomParameters({ login_hint: fbUser.email });
+        await reauthenticateWithPopup(fbUser, provider);
+        await linkWithCredential(fbUser, cred);
+      } else if (code === 'auth/operation-not-allowed') {
+        throw new Error(
+          'Ative "E-mail/senha" no Firebase Console (Authentication → Sign-in method) para habilitar login com senha.',
+        );
+      } else if (code === 'auth/weak-password') {
+        throw new Error('Senha fraca. Combine letras, números ou símbolos (mínimo 6 caracteres).');
+      } else {
+        throw new Error((err as Error).message || 'Não foi possível vincular a senha à sua conta.');
+      }
+    }
+    return 'linked';
+  }
+
+  if (!params.currentPassword) {
+    throw new Error('Informe sua senha atual para alterá-la.');
+  }
+  const currentCred = EmailAuthProvider.credential(fbUser.email, params.currentPassword);
+  try {
+    await reauthenticateWithCredential(fbUser, currentCred);
+    await updatePassword(fbUser, cleanPass);
+  } catch (err) {
+    const code = (err as { code?: string }).code || '';
+    if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
+      throw new Error('A senha atual informada está incorreta.');
+    }
+    if (code === 'auth/weak-password') {
+      throw new Error('Nova senha muito fraca. Utilize ao menos 6 caracteres combinando letras e números.');
+    }
+    throw new Error((err as Error).message || 'Não foi possível atualizar sua senha.');
+  }
+  return 'updated';
+}
+

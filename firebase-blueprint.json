@@ -106,6 +106,21 @@
       },
       "required": ["id", "storeId", "sku", "name", "categoryId", "categoryName", "categorySortOrder", "unit", "supplier", "packageSize", "baseCost", "alertThresholdPct", "prices", "active", "sortOrder", "ownerId", "memberIds", "createdAt", "updatedAt"]
     },
+    "PricingCostOverride": {
+      "title": "PricingCostOverride",
+      "description": "Store-scoped unit pricing cost override for an ingredient, decoupling recipe CMV calculation from monthly quote history.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ingredientId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "unitPrice": { "type": "number" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "memberIds": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "storeId", "ingredientId", "unitPrice", "ownerId", "memberIds", "updatedAt"]
+    },
     "Recipe": {
       "title": "Recipe",
       "description": "Store-scoped technical recipe sheet linking ingredients, unit gramatures/reference costs, and category/subgroup organization.",
@@ -220,6 +235,10 @@
     "/stores/{storeId}/ingredients/{ingredientId}": {
       "schema": { "$ref": "#/entities/Ingredient" },
       "description": "Store-specific official ingredients and monthly quotations."
+    },
+    "/stores/{storeId}/pricingCostOverrides/{ingredientId}": {
+      "schema": { "$ref": "#/entities/PricingCostOverride" },
+      "description": "Store-specific unit cost overrides used in recipe CMV pricing."
     },
     "/stores/{storeId}/recipes/{recipeId}": {
       "schema": { "$ref": "#/entities/Recipe" },

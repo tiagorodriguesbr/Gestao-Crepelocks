@@ -1,5 +1,11 @@
 import { initializeApp, getApps, type FirebaseApp } from 'firebase/app';
-import { getAuth, type Auth } from 'firebase/auth';
+import {
+  getAuth,
+  setPersistence,
+  browserLocalPersistence,
+  browserSessionPersistence,
+  type Auth,
+} from 'firebase/auth';
 import {
   getFirestore,
   initializeFirestore,
@@ -18,6 +24,13 @@ export const app: FirebaseApp =
   getApps().find((a) => a.name === '[DEFAULT]') ?? initializeApp(firebaseConfig);
 
 export const auth: Auth = getAuth(app);
+
+export async function applyAuthPersistence(rememberDevice: boolean): Promise<void> {
+  await setPersistence(
+    auth,
+    rememberDevice ? browserLocalPersistence : browserSessionPersistence,
+  );
+}
 
 /**
  * Secondary Firebase App strictly for Master account creation via Email/Password

@@ -9,9 +9,13 @@ import {
   Building2,
   X,
   RefreshCw,
+  CheckCircle2,
+  Lock,
 } from 'lucide-react';
 import {
   createUserAccountFs,
+  getCurrentAuthProviders,
+  linkOrUpdateOwnPasswordFs,
   sendUserPasswordResetFs,
   updateUserAccessFs,
 } from '../lib/firestoreStore';
@@ -26,6 +30,8 @@ interface AccessMfaViewProps {
   onNotify: (msg: string, tone?: 'info' | 'warn' | 'error') => void;
 }
 
+const CONTINGENCY_MASTER_EMAIL = 'admin@admin.com';
+
 function generateTempPassword(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
   let out = 'Cb@';
@@ -35,6 +41,173 @@ function generateTempPassword(): string {
   return out;
 }
 
+interface OwnPasswordCardProps {
+  user: AuthUser;
+  onNotify: (msg: string, tone?: 'info' | 'warn' | 'error') => void;
+}
+
+const OwnPasswordCard: React.FC<OwnPasswordCardProps> = ({ user, onNotify }) => {
+  const [providers, setProviders] = useState(() => getCurrentAuthProviders());
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showCurrent, setShowCurrent] = useState(false);
+  const [showNew, setShowNew] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (newPassword.length < 6) {
+      onNotify('A nova senha deve ter no mínimo 6 caracteres.', 'error');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      onNotify('A confirmação da nova senha não confere.', 'error');
+      return;
+    }
+    setSaving(true);
+    try {
+      const action = await linkOrUpdateOwnPasswordFs({
+        currentPassword: providers.hasPassword ? currentPassword : undefined,
+        newPassword,
+      });
+      const updatedProviders = getCurrentAuthProviders();
+      setProviders({
+        hasGoogle: updatedProviders.hasGoogle,
+        hasPassword: updatedProviders.hasPassword || action === 'linked' || action === 'updated',
+      });
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      onNotify(
+        action === 'linked'
+          ? `Senha vinculada com sucesso! Agora você também pode entrar usando ${user.email} e sua senha.`
+          : 'Sua senha de acesso foi atualizada com sucesso.',
+        'info',
+      );
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Lock className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
+          <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+            Minha Senha de Acesso (Login por E-mail)
+          </h2>
+        </div>
+        <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+          {providers.hasPassword
+            ? providers.hasGoogle
+              ? 'E-mail/Senha e Google vinculados'
+              : 'E-mail/Senha ativo'
+            : 'Entrou apenas via Google · Sem senha definida'}
+        </span>
+      </div>
+
+      <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+        {providers.hasPassword ? (
+          <>
+            Sua conta (<span className="font-mono text-slate-800 dark:text-slate-200">{user.email}</span>) já possui senha cadastrada para entrar na tela inicial. Preencha abaixo se desejar alterá-la.
+          </>
+        ) : (
+          <>
+            Como você entrou utilizando a conta Google (<span className="font-mono text-slate-800 dark:text-slate-200">{user.email}</span>), ainda não há uma senha própria configurada. Defina uma senha abaixo para passar a entrar com e-mail e senha sem depender do botão Google.
+          </>
+        )}
+      </p>
+
+      <form onSubmit={(e) => void handleSubmit(e)} className="grid grid-cols-1 md:grid-cols-3 gap-3.5 items-end">
+        {providers.hasPassword && (
+          <div>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+              Senha Atual
+            </label>
+            <div className="relative">
+              <input
+                type={showCurrent ? 'text' : 'password'}
+                required
+                value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)}
+                placeholder="Sua senha atual"
+                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-3 pr-9 py-2 text-xs font-mono text-slate-900 dark:text-slate-100"
+              />
+              <button
+                type="button"
+                onClick={() => setShowCurrent((s) => !s)}
+                aria-label="Mostrar senha atual"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                {showCurrent ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div>
+          <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+            {providers.hasPassword ? 'Nova Senha' : 'Definir Senha para Login'}
+          </label>
+          <div className="relative">
+            <input
+              type={showNew ? 'text' : 'password'}
+              required
+              minLength={6}
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              placeholder="Mínimo 6 caracteres"
+              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-3 pr-9 py-2 text-xs font-mono text-slate-900 dark:text-slate-100"
+            />
+            <button
+              type="button"
+              onClick={() => setShowNew((s) => !s)}
+              aria-label="Mostrar nova senha"
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+            >
+              {showNew ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+            </button>
+          </div>
+        </div>
+
+        <div>
+          <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+            Confirmar Nova Senha
+          </label>
+          <input
+            type={showNew ? 'text' : 'password'}
+            required
+            minLength={6}
+            value={confirmPassword}
+            onChange={(e) => setConfirmPassword(e.target.value)}
+            placeholder="Repita a nova senha"
+            className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-mono text-slate-900 dark:text-slate-100"
+          />
+        </div>
+
+        <div className={providers.hasPassword ? 'md:col-span-3 flex justify-end' : 'flex justify-end md:justify-start'}>
+          <button
+            type="submit"
+            disabled={saving}
+            className="inline-flex items-center gap-2 rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap"
+          >
+            <KeyRound className="w-3.5 h-3.5" />
+            {saving
+              ? 'Salvando...'
+              : providers.hasPassword
+                ? 'Atualizar Minha Senha'
+                : 'Definir Senha de Acesso'}
+          </button>
+        </div>
+      </form>
+    </section>
+  );
+};
+
 export const AccessMfaView: React.FC<AccessMfaViewProps> = ({
   user,
   users,
@@ -42,6 +215,16 @@ export const AccessMfaView: React.FC<AccessMfaViewProps> = ({
   onNotify,
 }) => {
   const isMaster = user.role === 'admin_master';
+  const contingencyUser = users.find(
+    (u) => u.email.toLowerCase() === CONTINGENCY_MASTER_EMAIL,
+  );
+
+  // Contingency Master activation form (Master only, when admin@admin.com does not exist yet)
+  const [contingencyName, setContingencyName] = useState('Administrador Segurança');
+  const [contingencyPass, setContingencyPass] = useState('');
+  const [contingencyConfirm, setContingencyConfirm] = useState('');
+  const [showContingencyPass, setShowContingencyPass] = useState(false);
+  const [creatingContingency, setCreatingContingency] = useState(false);
 
   // Create new account form (Master only)
   const [name, setName] = useState('');
@@ -73,6 +256,38 @@ export const AccessMfaView: React.FC<AccessMfaViewProps> = ({
     setEditStores((prev) =>
       prev.includes(storeId) ? prev.filter((id) => id !== storeId) : [...prev, storeId],
     );
+  };
+
+  const handleCreateContingencyMaster = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (contingencyPass.length < 6) {
+      onNotify('A senha de segurança deve ter no mínimo 6 caracteres.', 'error');
+      return;
+    }
+    if (contingencyPass !== contingencyConfirm) {
+      onNotify('A confirmação da senha de segurança não confere.', 'error');
+      return;
+    }
+    setCreatingContingency(true);
+    try {
+      const created = await createUserAccountFs(user, users, stores, {
+        name: contingencyName.trim() || 'Administrador Segurança',
+        email: CONTINGENCY_MASTER_EMAIL,
+        password: contingencyPass,
+        role: 'admin_master',
+        assignedStoreIds: stores.map((s) => s.id),
+      });
+      setContingencyPass('');
+      setContingencyConfirm('');
+      onNotify(
+        `Acesso de segurança Master (${created.email}) ativado com acesso total às ${stores.length} loja(s).`,
+        'info',
+      );
+    } catch (err) {
+      onNotify((err as Error).message, 'error');
+    } finally {
+      setCreatingContingency(false);
+    }
   };
 
   const handleCreateAccount = async (e: React.FormEvent) => {
@@ -219,6 +434,8 @@ export const AccessMfaView: React.FC<AccessMfaViewProps> = ({
             </div>
           </div>
         </div>
+
+        <OwnPasswordCard user={user} onNotify={onNotify} />
       </div>
     );
   }
@@ -257,6 +474,139 @@ export const AccessMfaView: React.FC<AccessMfaViewProps> = ({
           </p>
         </div>
       </div>
+
+      {/* Personal Password Linking / Update */}
+      <OwnPasswordCard user={user} onNotify={onNotify} />
+
+      {/* Guided Security Contingency Master Account (admin@admin.com) */}
+      <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              Acesso de Segurança Master ({CONTINGENCY_MASTER_EMAIL})
+            </h2>
+          </div>
+          {contingencyUser && (
+            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              {contingencyUser.active ? 'Ativo em Usuários Cadastrados' : 'Cadastrado (Desativado)'}
+            </span>
+          )}
+        </div>
+
+        {contingencyUser ? (
+          <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+            O login de contingência{' '}
+            <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+              {CONTINGENCY_MASTER_EMAIL}
+            </span>{' '}
+            já está provisionado com papel{' '}
+            <strong className="text-slate-800 dark:text-slate-200">
+              {ROLE_LABELS[contingencyUser.role]}
+            </strong>
+            . Caso precise redefinir permissões ou status, utilize a tabela abaixo.
+          </p>
+        ) : (
+          <>
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              Provisiona o acesso de segurança{' '}
+              <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                {CONTINGENCY_MASTER_EMAIL}
+              </span>{' '}
+              como <strong>Administrador Master</strong> com acesso imediato a todas as{' '}
+              <strong>{stores.length}</strong> loja(s). Informe a senha desejada diretamente abaixo; nenhuma senha é armazenada no código-fonte.
+            </p>
+
+            <form
+              onSubmit={(e) => void handleCreateContingencyMaster(e)}
+              className="grid grid-cols-1 md:grid-cols-4 gap-3.5 items-end"
+            >
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  E-mail de Contingência
+                </label>
+                <input
+                  type="email"
+                  readOnly
+                  value={CONTINGENCY_MASTER_EMAIL}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3 py-2 text-xs font-mono text-slate-600 dark:text-slate-300"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Identificação
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={contingencyName}
+                  onChange={(e) => setContingencyName(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-slate-100"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Senha de Segurança
+                </label>
+                <div className="relative">
+                  <input
+                    type={showContingencyPass ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    value={contingencyPass}
+                    onChange={(e) => setContingencyPass(e.target.value)}
+                    placeholder="Digite a senha Master"
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 pl-3 pr-9 py-2 text-xs font-mono text-slate-900 dark:text-slate-100"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowContingencyPass((s) => !s)}
+                    aria-label="Mostrar senha de segurança"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                  >
+                    {showContingencyPass ? (
+                      <EyeOff className="w-3.5 h-3.5" />
+                    ) : (
+                      <Eye className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Confirmar Senha
+                </label>
+                <input
+                  type={showContingencyPass ? 'text' : 'password'}
+                  required
+                  minLength={6}
+                  value={contingencyConfirm}
+                  onChange={(e) => setContingencyConfirm(e.target.value)}
+                  placeholder="Repita a senha"
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-mono text-slate-900 dark:text-slate-100"
+                />
+              </div>
+
+              <div className="md:col-span-4 flex justify-end">
+                <button
+                  type="submit"
+                  disabled={creatingContingency}
+                  className="inline-flex items-center gap-2 rounded-lg bg-slate-900 dark:bg-slate-100 px-4 py-2 text-xs font-semibold text-white dark:text-slate-900 hover:opacity-90 disabled:opacity-50 whitespace-nowrap"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  {creatingContingency
+                    ? 'Ativando acesso...'
+                    : `Ativar Acesso Master (${CONTINGENCY_MASTER_EMAIL})`}
+                </button>
+              </div>
+            </form>
+          </>
+        )}
+      </section>
 
       {/* Section 1: Create New Account Form */}
       <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">

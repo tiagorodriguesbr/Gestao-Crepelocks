@@ -259,9 +259,8 @@ export function computeRecipesAndProducts(
         let sumIng = 0;
         for (const it of r.items || []) {
           const ing = it.ingredientId ? ingById.get(it.ingredientId) : undefined;
-          const override = ym === latestMonth && ing
-            ? pricingCostOverrides[ing.id]
-            : undefined;
+          const override =
+            ym === latestMonth && ing ? pricingCostOverrides[ing.id] : undefined;
           const unitCost = computeRecipeItemUnitCost(it, ing, ym, override);
           const effectiveQty = Number(it.quantity) / Math.max(0.01, 1 - Number(it.lossFactorPct || 0) / 100);
           sumIng += effectiveQty * unitCost;
@@ -408,11 +407,12 @@ export function computeRecipesAndProducts(
       const cmvPct = latestCell?.cmvPct ?? 0;
       const grossMarginValue = latestCell?.marginValue ?? 0;
       const grossMarginPct = latestCell?.marginPct ?? 0;
-      const baseMarginPct = baseCell?.hasPrice ? baseCell.marginPct : grossMarginPct;
-      const marginDeltaPts = hasPrice ? Number((grossMarginPct - baseMarginPct).toFixed(2)) : 0;
+      const baseMarginPct = baseCell?.hasPrice && baseCell?.hasCost ? baseCell.marginPct : grossMarginPct;
+      const marginDeltaPts = hasPrice && hasCost ? Number((grossMarginPct - baseMarginPct).toFixed(2)) : 0;
       const suggestedPrice = hasCost
         ? Number((totalCmv / Math.max(0.05, 1 - targetMargin / 100)).toFixed(2))
         : 0;
+
       return {
         id: p.id,
         sku: p.sku,
@@ -442,7 +442,7 @@ export function computeRecipesAndProducts(
       };
     });
 
-  // Aggregated 12-month CMV & Margin series across priced products only
+  // Aggregated 12-month CMV & Margin series separated cleanly across costed & priced items
   const cmvMonthlySeries: CmvMonthlySeriesPoint[] = months.map((ym) => {
     let sumCost = 0;
     let sumPrice = 0;
@@ -463,7 +463,7 @@ export function computeRecipesAndProducts(
         priceCount++;
         sumPrice += cell.sellingPrice;
       }
-      if (cell.hasPrice && cell.hasCost) {
+      if (cell.hasCost && cell.hasPrice) {
         cmvCount++;
         sumCmvPct += cell.cmvPct;
         sumMarginPct += cell.marginPct;
@@ -633,9 +633,10 @@ export function getIngredientMovementsForMonth(
     if (!(previousPrice > 0)) continue;
 
     const momPct = Number((((currentPrice - previousPrice) / previousPrice) * 100).toFixed(2));
-    if (momPct !== 0) movements.push({ id: row.id, name: row.name, momPct });
+    if (momPct !== 0) {
+      movements.push({ id: row.id, name: row.name, momPct });
+    }
   }
-
   return movements;
 }
 
@@ -656,6 +657,7 @@ export function computeDashboardPayload(params: {
   const baseMonth = months[baseIndex];
   const baseRows = rows.filter((row) => (row.prices[baseMonth] || 0) > 0);
   const seriesMonths = months.slice(baseIndex);
+
   const priceAtOrBefore = (row: IngredientMatrixRow, monthIndex: number): number => {
     for (let idx = monthIndex; idx >= baseIndex; idx--) {
       const price = row.prices[months[idx]];
@@ -663,12 +665,14 @@ export function computeDashboardPayload(params: {
     }
     return 0;
   };
+
   const priceIndexAt = (monthIndex: number): number => {
     if (baseRows.length === 0) return 100;
-    const averageRelativePrice = baseRows.reduce((sum, row) => {
-      const basePrice = row.prices[baseMonth];
-      return sum + priceAtOrBefore(row, monthIndex) / basePrice;
-    }, 0) / baseRows.length;
+    const averageRelativePrice =
+      baseRows.reduce((sum, row) => {
+        const basePrice = row.prices[baseMonth];
+        return sum + priceAtOrBefore(row, monthIndex) / basePrice;
+      }, 0) / baseRows.length;
     return Number((averageRelativePrice * 100).toFixed(2));
   };
 

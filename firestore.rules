@@ -333,7 +333,7 @@ service cloud.firestore {
     // ==================== 1. ROLE REGISTRIES (MASTER-MANAGED) ====================
     match /masters/{uid} {
       allow get: if isValidId(uid) && isAuthorizedSession() && (request.auth.uid == uid || isMaster());
-      allow list: if isAuthorizedSession() && (resource.data.uid == request.auth.uid || isBootstrappedMaster());
+      allow list: if isAuthorizedSession() && (resource.data.uid == request.auth.uid || isMaster());
       allow create: if isValidId(uid) && isAuthorizedSession() && isValidRoleMarker(incoming()) &&
         incoming().uid == uid &&
         incoming().grantedBy == request.auth.uid &&
@@ -345,7 +345,7 @@ service cloud.firestore {
 
     match /admins/{uid} {
       allow get: if isValidId(uid) && isAuthorizedSession() && (request.auth.uid == uid || isAdminOrMaster());
-      allow list: if isAuthorizedSession() && (resource.data.uid == request.auth.uid || isBootstrappedMaster());
+      allow list: if isAuthorizedSession() && (resource.data.uid == request.auth.uid || isMaster());
       allow create: if isValidId(uid) && isAuthorizedSession() && isValidRoleMarker(incoming()) &&
         incoming().uid == uid &&
         incoming().grantedBy == request.auth.uid &&
@@ -361,7 +361,7 @@ service cloud.firestore {
       allow list: if isAuthorizedSession() && (
         resource.data.uid == request.auth.uid ||
         resource.data.workspaceOwnerId == request.auth.uid ||
-        isBootstrappedMaster()
+        isMaster()
       );
       allow create: if isValidId(uid) && isAuthorizedSession() && isValidUserProfile(incoming()) &&
         incoming().uid == uid &&
@@ -508,8 +508,10 @@ service cloud.firestore {
           incoming().ingredientId == existing().ingredientId &&
           incoming().ownerId == existing().ownerId &&
           incoming().updatedAt == request.time &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['unitPrice', 'updatedAt']) &&
-          isStoreMember(storeId);
+          (
+            (isMaster() && incoming().diff(existing()).affectedKeys().hasOnly(['unitPrice', 'memberIds', 'updatedAt'])) ||
+            (isStoreMember(storeId) && incoming().diff(existing()).affectedKeys().hasOnly(['unitPrice', 'updatedAt']))
+          );
         allow delete: if isValidId(storeId) && isValidId(ingredientId) && isStoreMember(storeId);
       }
 
@@ -551,7 +553,7 @@ service cloud.firestore {
         allow delete: if isValidId(storeId) && isValidId(recipeId) && isStoreMember(storeId);
       }
 
-      // 3e. Store Products (Month-by-Month Cost & Selling Price CMV Projections)
+      // 3d. Store Products (Month-by-Month Cost & Selling Price CMV Projections)
       match /products/{productId} {
         allow get: if isValidId(storeId) && isValidId(productId) && isAuthorizedSession() && (
           existing().ownerId == request.auth.uid ||
@@ -591,7 +593,7 @@ service cloud.firestore {
         allow delete: if isValidId(storeId) && isValidId(productId) && isStoreMember(storeId);
       }
 
-      // 3f. Store Immutable Activity Logs
+      // 3e. Store Immutable Activity Logs
       match /auditLogs/{logId} {
         allow get: if isValidId(storeId) && isValidId(logId) && isAuthorizedSession() && (
           existing().ownerId == request.auth.uid ||
@@ -615,7 +617,7 @@ service cloud.firestore {
         allow delete: if isValidId(storeId) && isValidId(logId) && isMaster();
       }
 
-      // 3g. Store Backup History
+      // 3f. Store Backup History
       match /backupHistory/{backupId} {
         allow get: if isValidId(storeId) && isValidId(backupId) && isAuthorizedSession() && (
           existing().ownerId == request.auth.uid ||

@@ -354,12 +354,13 @@ function CustoBaseApp() {
   );
 
   const recipesComputed = useMemo(
-    () => computeRecipesAndProducts(
-      storeData.recipes,
-      storeData.products,
-      storeData.ingredients,
-      storeData.pricingCostOverrides,
-    ),
+    () =>
+      computeRecipesAndProducts(
+        storeData.recipes,
+        storeData.products,
+        storeData.ingredients,
+        storeData.pricingCostOverrides,
+      ),
     [storeData.recipes, storeData.products, storeData.ingredients, storeData.pricingCostOverrides],
   );
 

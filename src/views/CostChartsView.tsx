@@ -518,7 +518,9 @@ export const CostChartsView: React.FC<CostChartsViewProps> = ({
                 className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs text-slate-800 dark:text-slate-200"
               >
                 {dashboard.months.map((month) => (
-                  <option key={month} value={month}>{formatMonthShort(month)}</option>
+                  <option key={month} value={month}>
+                    {formatMonthShort(month)}
+                  </option>
                 ))}
               </select>
             </label>
