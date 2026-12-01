@@ -17,7 +17,7 @@ import {
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
-export const BOOTSTRAPPED_ADMIN_EMAIL = 'tiago.rodrigues2933@gmail.com';
+export const BOOTSTRAPPED_ADMIN_EMAIL = 'tiago@crepelocks.com.br';
 export const FIREBASE_CONFIG = firebaseConfig;
 
 export const app: FirebaseApp =

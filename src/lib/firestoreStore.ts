@@ -51,6 +51,15 @@ import {
   type OfficialTechnicalSheetSeed,
 } from './technicalSheetsCatalog';
 import { sha256HexBrowser, timestampToIso } from './api';
+import {
+  REVENUE_ENTRY_SEEDS,
+  REVENUE_STORE_SEEDS,
+} from './revenueSeedData';
+import {
+  makeRevenueEntryId,
+  makeYearMonthKey,
+  type ParsedRevenueImportRow,
+} from './revenueAnalytics';
 import type {
   AuditLogRow,
   AuthMethod,
@@ -61,6 +70,10 @@ import type {
   FsProductDoc,
   FsRecipeDoc,
   FsRecipeItem,
+  FsRevenueEntryDoc,
+  FsRevenueStoreDoc,
+  RevenueStoreClassification,
+  RevenueStoreStatus,
   StoreCollections,
   StoreDoc,
   StoreType,
@@ -439,6 +452,16 @@ export async function ensureUserAndBootstrapStores(firebaseUser: User): Promise<
       let justSeeded = false;
       let migratedFromLegacy = false;
 
+      if (matrizSnap.exists() && matrizSnap.data()?.seeded) {
+        const existingMembers = (matrizSnap.data()?.memberIds as string[]) || [];
+        if (!existingMembers.includes(uid)) {
+          await updateDoc(matrizRef, {
+            memberIds: Array.from(new Set<string>([uid, ...existingMembers])).slice(0, 50),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+
       if (!matrizSnap.exists() || !matrizSnap.data()?.seeded) {
         const memberIds = matrizSnap.exists()
           ? Array.from(new Set<string>([uid, ...((matrizSnap.data()?.memberIds as string[]) || [])]))
@@ -671,10 +694,12 @@ export function subscribeNetworkMeta(
 
   const emit = () => onData({ stores, users });
 
-  const qStores = query(
-    collection(db, 'stores'),
-    where('memberIds', 'array-contains', currentUser.uid),
-  );
+  const isBootMaster =
+    currentUser.email.trim().toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
+
+  const qStores = isBootMaster
+    ? collection(db, 'stores')
+    : query(collection(db, 'stores'), where('memberIds', 'array-contains', currentUser.uid));
 
   unsubs.push(
     onSnapshot(
@@ -788,12 +813,18 @@ export function subscribeStoreData(
     onData({ ...state, store });
   };
   const unsubs: Unsubscribe[] = [];
+  const isBootMaster =
+    currentUser.email.trim().toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
   const memberFilter = where('memberIds', 'array-contains', currentUser.uid);
+  const subQuery = (sub: string) =>
+    isBootMaster
+      ? collection(db, `stores/${store.id}/${sub}`)
+      : query(collection(db, `stores/${store.id}/${sub}`), memberFilter);
   const base = `stores/${store.id}`;
 
   unsubs.push(
     onSnapshot(
-      query(collection(db, `${base}/categories`), memberFilter),
+      subQuery('categories'),
       (snap) => {
         state.categories = snap.docs
           .map((d) => {
@@ -819,7 +850,7 @@ export function subscribeStoreData(
 
   unsubs.push(
     onSnapshot(
-      query(collection(db, `${base}/ingredients`), memberFilter),
+      subQuery('ingredients'),
       (snap) => {
         state.ingredients = snap.docs
           .map((d) => {
@@ -860,7 +891,7 @@ export function subscribeStoreData(
 
   unsubs.push(
     onSnapshot(
-      query(collection(db, `${base}/recipes`), memberFilter),
+      subQuery('recipes'),
       (snap) => {
         state.recipes = snap.docs
           .map((d) => {
@@ -897,7 +928,7 @@ export function subscribeStoreData(
 
   unsubs.push(
     onSnapshot(
-      query(collection(db, `${base}/products`), memberFilter),
+      subQuery('products'),
       (snap) => {
         state.products = snap.docs
           .map((d) => {
@@ -937,7 +968,7 @@ export function subscribeStoreData(
 
   unsubs.push(
     onSnapshot(
-      query(collection(db, `${base}/pricingCostOverrides`), memberFilter),
+      subQuery('pricingCostOverrides'),
       (snap) => {
         const overrides: Record<string, number> = {};
         for (const overrideDoc of snap.docs) {
@@ -958,7 +989,7 @@ export function subscribeStoreData(
 
   unsubs.push(
     onSnapshot(
-      query(collection(db, `${base}/auditLogs`), memberFilter),
+      subQuery('auditLogs'),
       (snap) => {
         state.auditLogs = snap.docs
           .map((d) => {
@@ -986,7 +1017,7 @@ export function subscribeStoreData(
 
   unsubs.push(
     onSnapshot(
-      query(collection(db, `${base}/backupHistory`), memberFilter),
+      subQuery('backupHistory'),
       (snap) => {
         state.backupHistory = snap.docs
           .map((d) => {
@@ -3130,4 +3161,546 @@ export async function linkOrUpdateOwnPasswordFs(params: {
   }
   return 'updated';
 }
+
+// ============================================================================
+// 9. FATURAMENTO MODULE (MASTER-ONLY, SEPARATE REVENUE STORES & ENTRIES)
+// ============================================================================
+
+export function subscribeRevenueData(
+  currentUser: AuthUser,
+  onData: (payload: {
+    stores: FsRevenueStoreDoc[];
+    entries: FsRevenueEntryDoc[];
+    ready: boolean;
+  }) => void,
+  onError: (err: Error) => void,
+): Unsubscribe {
+  if (currentUser.role !== 'admin_master') {
+    onData({ stores: [], entries: [], ready: true });
+    return () => {};
+  }
+
+  let stores: FsRevenueStoreDoc[] = [];
+  let entries: FsRevenueEntryDoc[] = [];
+  let storesReady = false;
+  let entriesReady = false;
+
+  const emit = () => {
+    onData({
+      stores,
+      entries,
+      ready: storesReady && entriesReady,
+    });
+  };
+
+  const unsubStores = onSnapshot(
+    collection(db, 'revenueStores'),
+    (snap) => {
+      stores = snap.docs
+        .map((d) => {
+          const x = d.data();
+          const cls = x.classification;
+          const st = x.status;
+          return {
+            id: String(x.id || d.id),
+            name: String(x.name || ''),
+            classification: (cls === 'matriz' || cls === 'filial' || cls === 'franquia'
+              ? cls
+              : 'filial') as RevenueStoreClassification,
+            status: (st === 'encerrada' ? 'encerrada' : 'ativa') as RevenueStoreStatus,
+            closedYear:
+              typeof x.closedYear === 'number' && Number.isFinite(x.closedYear)
+                ? x.closedYear
+                : null,
+            notes: String(x.notes || ''),
+            sortOrder: Number(x.sortOrder || 0),
+            ownerId: String(x.ownerId || ''),
+            createdAt: timestampToIso(x.createdAt),
+            updatedAt: timestampToIso(x.updatedAt),
+          };
+        })
+        .sort((a, b) =>
+          a.sortOrder !== b.sortOrder
+            ? a.sortOrder - b.sortOrder
+            : a.name.localeCompare(b.name, 'pt-BR'),
+        );
+      storesReady = true;
+      emit();
+    },
+    (err) => onError(err),
+  );
+
+  const unsubEntries = onSnapshot(
+    collection(db, 'revenueEntries'),
+    (snap) => {
+      entries = snap.docs
+        .map((d) => {
+          const x = d.data();
+          const year = Number(x.year || 2025);
+          const monthNum = Number(x.monthNum || 1);
+          return {
+            id: String(x.id || d.id),
+            year,
+            monthNum,
+            yearMonth: String(x.yearMonth || makeYearMonthKey(year, monthNum)),
+            storeId: String(x.storeId || ''),
+            storeName: String(x.storeName || ''),
+            ifoodRevenue: Number(x.ifoodRevenue || 0),
+            ifoodOrders: Number(x.ifoodOrders || 0),
+            storeRevenue: Number(x.storeRevenue || 0),
+            storeOrders: Number(x.storeOrders || 0),
+            ownerId: String(x.ownerId || ''),
+            updatedByEmail: String(x.updatedByEmail || ''),
+            createdAt: timestampToIso(x.createdAt),
+            updatedAt: timestampToIso(x.updatedAt),
+          };
+        })
+        .sort((a, b) =>
+          a.year !== b.year
+            ? b.year - a.year
+            : a.monthNum !== b.monthNum
+              ? b.monthNum - a.monthNum
+              : a.storeName.localeCompare(b.storeName, 'pt-BR'),
+        );
+      entriesReady = true;
+      emit();
+    },
+    (err) => onError(err),
+  );
+
+  return () => {
+    unsubStores();
+    unsubEntries();
+  };
+}
+
+export async function seedInitialRevenueDataFs(currentMaster: AuthUser): Promise<{
+  seeded: boolean;
+  storeCount: number;
+  entryCount: number;
+}> {
+  if (currentMaster.role !== 'admin_master') {
+    return { seeded: false, storeCount: 0, entryCount: 0 };
+  }
+
+  try {
+    const [existingStoresSnap, existingEntriesSnap] = await Promise.all([
+      getDocs(collection(db, 'revenueStores')),
+      getDocs(collection(db, 'revenueEntries')),
+    ]);
+
+    const ops: BatchOp[] = [];
+    let storeCount = 0;
+    let entryCount = 0;
+
+    if (existingStoresSnap.empty) {
+      for (const s of REVENUE_STORE_SEEDS) {
+        ops.push({
+          type: 'set',
+          path: 'revenueStores',
+          id: s.id,
+          data: {
+            id: s.id,
+            name: s.name,
+            classification: s.classification,
+            status: s.status,
+            closedYear: s.closedYear,
+            notes: s.notes,
+            sortOrder: s.sortOrder,
+            ownerId: currentMaster.uid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+        });
+        storeCount++;
+      }
+    }
+
+    if (existingEntriesSnap.empty) {
+      const email = getSessionEmail(currentMaster.email).slice(0, 200);
+      for (const e of REVENUE_ENTRY_SEEDS) {
+        ops.push({
+          type: 'set',
+          path: 'revenueEntries',
+          id: e.id,
+          data: {
+            id: e.id,
+            year: e.year,
+            monthNum: e.monthNum,
+            yearMonth: e.yearMonth,
+            storeId: e.storeId,
+            storeName: e.storeName,
+            ifoodRevenue: e.ifoodRevenue,
+            ifoodOrders: e.ifoodOrders,
+            storeRevenue: e.storeRevenue,
+            storeOrders: e.storeOrders,
+            ownerId: currentMaster.uid,
+            updatedByEmail: email,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+        });
+        entryCount++;
+      }
+    }
+
+    if (ops.length === 0) {
+      return { seeded: false, storeCount: 0, entryCount: 0 };
+    }
+
+    await commitChunkedOps(ops, OperationType.WRITE, 'revenue/seed');
+    return { seeded: true, storeCount, entryCount };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'revenue/seed');
+  }
+}
+
+export async function createRevenueStoreFs(
+  currentMaster: AuthUser,
+  existingStores: FsRevenueStoreDoc[],
+  payload: {
+    name: string;
+    classification: RevenueStoreClassification;
+    status: RevenueStoreStatus;
+    closedYear: number | null;
+    notes: string;
+  },
+): Promise<FsRevenueStoreDoc> {
+  const cleanName = payload.name.trim().slice(0, 80);
+  if (!cleanName) {
+    throw new Error('Informe o nome da loja de faturamento.');
+  }
+  const dup = existingStores.some(
+    (s) => s.name.trim().toLowerCase() === cleanName.toLowerCase(),
+  );
+  if (dup) {
+    throw new Error(`Já existe uma loja de faturamento chamada "${cleanName}".`);
+  }
+
+  let baseId = `rev_${sanitizeId(cleanName, 'loja').toLowerCase()}`.slice(0, 80);
+  if (existingStores.some((s) => s.id === baseId)) {
+    baseId = `${baseId}_${Date.now().toString(36).slice(-4)}`.slice(0, 80);
+  }
+  const maxOrder = existingStores.reduce((m, s) => Math.max(m, s.sortOrder), 0);
+  const closedYear =
+    payload.status === 'encerrada'
+      ? payload.closedYear && payload.closedYear >= 2000 && payload.closedYear <= 2100
+        ? Math.round(payload.closedYear)
+        : new Date().getFullYear()
+      : null;
+
+  const data = {
+    id: baseId,
+    name: cleanName,
+    classification: payload.classification,
+    status: payload.status,
+    closedYear,
+    notes: payload.notes.trim().slice(0, 240),
+    sortOrder: maxOrder + 1,
+    ownerId: currentMaster.uid,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    await setDoc(doc(db, 'revenueStores', baseId), data);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `revenueStores/${baseId}`);
+  }
+
+  return {
+    id: baseId,
+    name: cleanName,
+    classification: payload.classification,
+    status: payload.status,
+    closedYear,
+    notes: data.notes,
+    sortOrder: maxOrder + 1,
+    ownerId: currentMaster.uid,
+    createdAt: new Date().toISOString(),
+  };
+}
+
+export async function updateRevenueStoreFs(
+  store: FsRevenueStoreDoc,
+  existingEntries: FsRevenueEntryDoc[],
+  patch: {
+    name: string;
+    classification: RevenueStoreClassification;
+    status: RevenueStoreStatus;
+    closedYear: number | null;
+    notes: string;
+  },
+): Promise<void> {
+  const cleanName = patch.name.trim().slice(0, 80);
+  if (!cleanName) {
+    throw new Error('Informe o nome da loja.');
+  }
+  const closedYear =
+    patch.status === 'encerrada'
+      ? patch.closedYear && patch.closedYear >= 2000 && patch.closedYear <= 2100
+        ? Math.round(patch.closedYear)
+        : new Date().getFullYear()
+      : null;
+
+  const ops: BatchOp[] = [
+    {
+      type: 'update',
+      path: 'revenueStores',
+      id: store.id,
+      data: {
+        name: cleanName,
+        classification: patch.classification,
+        status: patch.status,
+        closedYear,
+        notes: patch.notes.trim().slice(0, 240),
+        updatedAt: serverTimestamp(),
+      },
+    },
+  ];
+
+  if (cleanName !== store.name) {
+    for (const e of existingEntries) {
+      if (e.storeId === store.id && e.storeName !== cleanName) {
+        ops.push({
+          type: 'update',
+          path: 'revenueEntries',
+          id: e.id,
+          data: {
+            storeName: cleanName,
+            updatedAt: serverTimestamp(),
+          },
+        });
+      }
+    }
+  }
+
+  await commitChunkedOps(ops, OperationType.UPDATE, `revenueStores/${store.id}`);
+}
+
+export async function deleteRevenueStoreFs(
+  store: FsRevenueStoreDoc,
+  existingEntries: FsRevenueEntryDoc[],
+): Promise<void> {
+  const ops: BatchOp[] = existingEntries
+    .filter((e) => e.storeId === store.id)
+    .map((e) => ({
+      type: 'delete',
+      path: 'revenueEntries',
+      id: e.id,
+    }));
+
+  ops.push({
+    type: 'delete',
+    path: 'revenueStores',
+    id: store.id,
+  });
+
+  await commitChunkedOps(ops, OperationType.DELETE, `revenueStores/${store.id}`);
+}
+
+export async function upsertRevenueEntryFs(
+  currentMaster: AuthUser,
+  stores: FsRevenueStoreDoc[],
+  payload: {
+    year: number;
+    monthNum: number;
+    storeId: string;
+    ifoodRevenue: number;
+    ifoodOrders: number;
+    storeRevenue: number;
+    storeOrders: number;
+    existingEntries?: FsRevenueEntryDoc[];
+  },
+): Promise<void> {
+  const store = stores.find((s) => s.id === payload.storeId);
+  if (!store) {
+    throw new Error('Selecione uma loja válida.');
+  }
+  const year = Math.round(payload.year);
+  const monthNum = Math.round(payload.monthNum);
+  if (year < 2000 || year > 2100 || monthNum < 1 || monthNum > 12) {
+    throw new Error('Informe um ano e mês válidos.');
+  }
+
+  const ifoodRevenue = Math.max(0, Number((payload.ifoodRevenue || 0).toFixed(2)));
+  const ifoodOrders = Math.max(0, Math.round(payload.ifoodOrders || 0));
+  const storeRevenue = Math.max(0, Number((payload.storeRevenue || 0).toFixed(2)));
+  const storeOrders = Math.max(0, Math.round(payload.storeOrders || 0));
+
+  const existing = payload.existingEntries?.find(
+    (e) => e.year === year && e.monthNum === monthNum && e.storeId === store.id,
+  );
+  const id = existing?.id || makeRevenueEntryId(year, monthNum, store.id);
+  const email = getSessionEmail(currentMaster.email).slice(0, 200);
+  const ref = doc(db, 'revenueEntries', id);
+
+  try {
+    const existsOnServer = existing ? true : (await getDoc(ref)).exists();
+    if (existsOnServer) {
+      await updateDoc(ref, {
+        storeName: store.name,
+        ifoodRevenue,
+        ifoodOrders,
+        storeRevenue,
+        storeOrders,
+        updatedByEmail: email,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        id,
+        year,
+        monthNum,
+        yearMonth: makeYearMonthKey(year, monthNum),
+        storeId: store.id,
+        storeName: store.name,
+        ifoodRevenue,
+        ifoodOrders,
+        storeRevenue,
+        storeOrders,
+        ownerId: currentMaster.uid,
+        updatedByEmail: email,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `revenueEntries/${id}`);
+  }
+}
+
+export async function deleteRevenueEntryFs(entryId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'revenueEntries', entryId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `revenueEntries/${entryId}`);
+  }
+}
+
+export async function importRevenueBatchFs(
+  currentMaster: AuthUser,
+  existingStores: FsRevenueStoreDoc[],
+  existingEntries: FsRevenueEntryDoc[],
+  rows: ParsedRevenueImportRow[],
+  newStoresToCreate: Array<{
+    name: string;
+    classification: RevenueStoreClassification;
+    status: RevenueStoreStatus;
+  }>,
+): Promise<{ storesCreated: number; entriesUpdated: number; entriesCreated: number }> {
+  const ops: BatchOp[] = [];
+  const email = getSessionEmail(currentMaster.email).slice(0, 200);
+  const storeByNorm = new Map<string, { id: string; name: string }>();
+
+  for (const s of existingStores) {
+    storeByNorm.set(s.name.trim().toLowerCase(), { id: s.id, name: s.name });
+  }
+
+  let nextSort = existingStores.reduce((m, s) => Math.max(m, s.sortOrder), 0);
+  let storesCreated = 0;
+
+  for (const ns of newStoresToCreate) {
+    const cleanName = ns.name.trim().slice(0, 80);
+    if (!cleanName || storeByNorm.has(cleanName.toLowerCase())) continue;
+    nextSort++;
+    let id = `rev_${sanitizeId(cleanName, 'loja').toLowerCase()}`.slice(0, 80);
+    if (
+      existingStores.some((s) => s.id === id) ||
+      Array.from(storeByNorm.values()).some((v) => v.id === id)
+    ) {
+      id = `${id}_${nextSort}`.slice(0, 80);
+    }
+    storeByNorm.set(cleanName.toLowerCase(), { id, name: cleanName });
+    ops.push({
+      type: 'set',
+      path: 'revenueStores',
+      id,
+      data: {
+        id,
+        name: cleanName,
+        classification: ns.classification,
+        status: ns.status,
+        closedYear: ns.status === 'encerrada' ? new Date().getFullYear() : null,
+        notes: 'Criada via importação Excel',
+        sortOrder: nextSort,
+        ownerId: currentMaster.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      },
+    });
+    storesCreated++;
+  }
+
+  const existingByKey = new Map<string, FsRevenueEntryDoc>();
+  for (const e of existingEntries) {
+    existingByKey.set(`${e.year}::${e.monthNum}::${e.storeId}`, e);
+  }
+
+  let entriesUpdated = 0;
+  let entriesCreated = 0;
+
+  for (const row of rows) {
+    const resolved =
+      (row.matchedStoreId
+        ? existingStores.find((s) => s.id === row.matchedStoreId)
+        : null) || storeByNorm.get(row.storeName.trim().toLowerCase());
+    if (!resolved) continue;
+
+    const existing = existingByKey.get(`${row.year}::${row.monthNum}::${resolved.id}`);
+    const ifoodRevenue = Math.max(0, Number(row.ifoodRevenue.toFixed(2)));
+    const ifoodOrders = Math.max(0, Math.round(row.ifoodOrders));
+    const storeRevenue = Math.max(0, Number(row.storeRevenue.toFixed(2)));
+    const storeOrders = Math.max(0, Math.round(row.storeOrders));
+
+    if (existing) {
+      ops.push({
+        type: 'update',
+        path: 'revenueEntries',
+        id: existing.id,
+        data: {
+          storeName: resolved.name,
+          ifoodRevenue,
+          ifoodOrders,
+          storeRevenue,
+          storeOrders,
+          updatedByEmail: email,
+          updatedAt: serverTimestamp(),
+        },
+      });
+      entriesUpdated++;
+    } else {
+      const id = makeRevenueEntryId(row.year, row.monthNum, resolved.id);
+      ops.push({
+        type: 'set',
+        path: 'revenueEntries',
+        id,
+        data: {
+          id,
+          year: row.year,
+          monthNum: row.monthNum,
+          yearMonth: row.yearMonth,
+          storeId: resolved.id,
+          storeName: resolved.name,
+          ifoodRevenue,
+          ifoodOrders,
+          storeRevenue,
+          storeOrders,
+          ownerId: currentMaster.uid,
+          updatedByEmail: email,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+      });
+      entriesCreated++;
+    }
+  }
+
+  if (ops.length > 0) {
+    await commitChunkedOps(ops, OperationType.WRITE, 'revenueEntries/import');
+  }
+
+  return { storesCreated, entriesUpdated, entriesCreated };
+}
+
 

@@ -23,12 +23,15 @@ import {
   Plus,
   LogOut,
   Clock,
+  BadgeDollarSign,
 } from 'lucide-react';
 import { auth } from './lib/firebase';
 import { signOutFirebase } from './lib/googleWorkspace';
 import {
   ensureUserAndBootstrapStores,
+  seedInitialRevenueDataFs,
   subscribeNetworkMeta,
+  subscribeRevenueData,
   subscribeStoreData,
   syncOfficialMenuCatalogFs,
   upsertIngredientPriceFs,
@@ -41,6 +44,7 @@ import {
 import { formatCurrencyBRL } from './lib/api';
 import { exportComparativePdf, exportFinancialExcel } from './lib/exporters';
 import { OverviewView } from './views/OverviewView';
+import { RevenueView } from './views/RevenueView';
 import { SpreadsheetView } from './views/SpreadsheetView';
 import { CostChartsView } from './views/CostChartsView';
 import { RecipesCmvView } from './views/RecipesCmvView';
@@ -55,7 +59,14 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ROLE_LABELS, STORE_TYPE_LABELS } from './types';
-import type { ActiveTab, AuthUser, StoreCollections, StoreDoc } from './types';
+import type {
+  ActiveTab,
+  AuthUser,
+  FsRevenueEntryDoc,
+  FsRevenueStoreDoc,
+  StoreCollections,
+  StoreDoc,
+} from './types';
 
 interface NavDef {
   id: ActiveTab;
@@ -66,6 +77,7 @@ interface NavDef {
 
 const NAV_ITEMS: NavDef[] = [
   { id: 'overview', label: 'Visão Geral', icon: LayoutDashboard },
+  { id: 'revenue', label: 'Faturamento', icon: BadgeDollarSign, masterOnly: true },
   { id: 'spreadsheet', label: 'Planilha de Custos', icon: Table2 },
   { id: 'cost-charts', label: 'Gráficos de Custos', icon: TrendingUp },
   { id: 'recipes', label: 'Receitas e CMV', icon: ChefHat },
@@ -116,6 +128,12 @@ function CustoBaseApp() {
   const [storeLoading, setStoreLoading] = useState(true);
   const [syncingOfficialSheets, setSyncingOfficialSheets] = useState(false);
   const autoSyncedStoresRef = useRef<Set<string>>(new Set());
+
+  // Master-Only Faturamento Module State
+  const [revenueStores, setRevenueStores] = useState<FsRevenueStoreDoc[]>([]);
+  const [revenueEntries, setRevenueEntries] = useState<FsRevenueEntryDoc[]>([]);
+  const [revenueLoading, setRevenueLoading] = useState(false);
+  const revenueSeedAttemptedRef = useRef(false);
 
   // Toast Notification
   const [toast, setToast] = useState<{ msg: string; tone: 'info' | 'warn' | 'error' } | null>(null);
@@ -171,6 +189,10 @@ function CustoBaseApp() {
         setStores([]);
         setUsers([]);
         setStoreData(EMPTY_STORE_DATA);
+        setRevenueStores([]);
+        setRevenueEntries([]);
+        setRevenueLoading(false);
+        revenueSeedAttemptedRef.current = false;
         setNetworkReady(false);
         setStoreLoading(false);
         setAuthReady(true);
@@ -222,6 +244,54 @@ function CustoBaseApp() {
       },
       (err) => {
         notify(`Erro de sincronização de rede: ${err.message}`, 'error');
+      },
+    );
+
+    return () => unsub();
+  }, [user, notify]);
+
+  // Subscribe to Master-only Faturamento collections and seed initial 2025-2026 data once
+  useEffect(() => {
+    if (!user || !user.active || user.role !== 'admin_master') {
+      setRevenueStores([]);
+      setRevenueEntries([]);
+      setRevenueLoading(false);
+      return;
+    }
+
+    setRevenueLoading(true);
+    const unsub = subscribeRevenueData(
+      user,
+      ({ stores: revStores, entries: revEntries, ready }) => {
+        setRevenueStores(revStores);
+        setRevenueEntries(revEntries);
+        if (ready) {
+          setRevenueLoading(false);
+          if (
+            revStores.length === 0 &&
+            revEntries.length === 0 &&
+            !revenueSeedAttemptedRef.current
+          ) {
+            revenueSeedAttemptedRef.current = true;
+            void seedInitialRevenueDataFs(user)
+              .then((res) => {
+                if (res.seeded) {
+                  notify(
+                    `Base de Faturamento inicializada com ${res.storeCount} lojas e ${res.entryCount} lançamentos reais (2025–2026).`,
+                    'info',
+                  );
+                }
+              })
+              .catch((err) => {
+                revenueSeedAttemptedRef.current = false;
+                notify(`Falha ao inicializar Base de Faturamento: ${(err as Error).message}`, 'warn');
+              });
+          }
+        }
+      },
+      (err) => {
+        setRevenueLoading(false);
+        notify(`Erro ao sincronizar Faturamento: ${err.message}`, 'error');
       },
     );
 
@@ -329,9 +399,13 @@ function CustoBaseApp() {
     notify,
   ]);
 
-  // Guard master-only tab
+  // Guard master-only tabs
   useEffect(() => {
-    if (user && user.role !== 'admin_master' && activeTab === 'stores') {
+    if (
+      user &&
+      user.role !== 'admin_master' &&
+      (activeTab === 'stores' || activeTab === 'revenue')
+    ) {
       setActiveTab('overview');
     }
   }, [user, activeTab]);
@@ -676,7 +750,11 @@ function CustoBaseApp() {
 
         {/* Main Workspace */}
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto">
-          {networkReady && !activeStore && activeTab !== 'stores' && activeTab !== 'access' ? (
+          {networkReady &&
+          !activeStore &&
+          activeTab !== 'stores' &&
+          activeTab !== 'access' &&
+          activeTab !== 'revenue' ? (
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-10 text-center space-y-3">
               <Building2 className="w-8 h-8 text-slate-400 mx-auto" />
               <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
@@ -697,6 +775,16 @@ function CustoBaseApp() {
                   onNavigate={setActiveTab}
                   onExportPdf={() => handleExportPdf()}
                   onExportExcel={() => handleExportExcel()}
+                />
+              )}
+
+              {activeTab === 'revenue' && user.role === 'admin_master' && (
+                <RevenueView
+                  user={user}
+                  stores={revenueStores}
+                  entries={revenueEntries}
+                  loading={revenueLoading}
+                  onNotify={notify}
                 />
               )}
 

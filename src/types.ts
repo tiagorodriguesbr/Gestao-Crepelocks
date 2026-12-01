@@ -316,8 +316,44 @@ export interface StoreCollections {
   coreReady?: boolean;
 }
 
+export type RevenueStoreClassification = 'matriz' | 'filial' | 'franquia';
+export type RevenueStoreStatus = 'ativa' | 'encerrada';
+export type RevenueChannel = 'geral' | 'ifood' | 'loja';
+export type RevenueMatrixMetric = 'revenue' | 'orders' | 'ticket';
+
+export interface FsRevenueStoreDoc {
+  id: string;
+  name: string;
+  classification: RevenueStoreClassification;
+  status: RevenueStoreStatus;
+  closedYear: number | null;
+  notes: string;
+  sortOrder: number;
+  ownerId: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface FsRevenueEntryDoc {
+  id: string;
+  year: number;
+  monthNum: number;
+  yearMonth: string;
+  storeId: string;
+  storeName: string;
+  ifoodRevenue: number;
+  ifoodOrders: number;
+  storeRevenue: number;
+  storeOrders: number;
+  ownerId: string;
+  updatedByEmail: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
 export type ActiveTab =
   | 'overview'
+  | 'revenue'
   | 'spreadsheet'
   | 'cost-charts'
   | 'recipes'
@@ -338,4 +374,15 @@ export const STORE_TYPE_LABELS: Record<StoreType, string> = {
   matriz: 'Matriz',
   filial: 'Filial',
   franquia: 'Franquia',
+};
+
+export const REVENUE_CLASSIFICATION_LABELS: Record<RevenueStoreClassification, string> = {
+  matriz: 'Matriz',
+  filial: 'Filial Própria',
+  franquia: 'Franquia',
+};
+
+export const REVENUE_STATUS_LABELS: Record<RevenueStoreStatus, string> = {
+  ativa: 'Ativa',
+  encerrada: 'Encerrada',
 };

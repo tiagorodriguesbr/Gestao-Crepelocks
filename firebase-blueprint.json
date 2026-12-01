@@ -209,6 +209,46 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "storeId", "destination", "filename", "sizeBytes", "driveFileId", "checksumSha256", "createdByUid", "createdByEmail", "ownerId", "memberIds", "createdAt"]
+    },
+    "RevenueStore": {
+      "title": "RevenueStore",
+      "description": "Independent store unit for the Master-only Faturamento module with Matriz/Filial Própria/Franquia classification.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "classification": { "type": "string", "enum": ["matriz", "filial", "franquia"] },
+        "status": { "type": "string", "enum": ["ativa", "encerrada"] },
+        "closedYear": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 240 },
+        "sortOrder": { "type": "number" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "classification", "status", "closedYear", "notes", "sortOrder", "ownerId", "createdAt", "updatedAt"]
+    },
+    "RevenueEntry": {
+      "title": "RevenueEntry",
+      "description": "Monthly store revenue and order counts split by iFood and Loja channels (Master-only).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "year": { "type": "number" },
+        "monthNum": { "type": "number" },
+        "yearMonth": { "type": "string", "minLength": 7, "maxLength": 7, "pattern": "^\\d{4}-\\d{2}$" },
+        "storeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storeName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "ifoodRevenue": { "type": "number" },
+        "ifoodOrders": { "type": "number" },
+        "storeRevenue": { "type": "number" },
+        "storeOrders": { "type": "number" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedByEmail": { "type": "string", "format": "email", "minLength": 3, "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "year", "monthNum", "yearMonth", "storeId", "storeName", "ifoodRevenue", "ifoodOrders", "storeRevenue", "storeOrders", "ownerId", "updatedByEmail", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -255,6 +295,14 @@
     "/stores/{storeId}/backupHistory/{backupId}": {
       "schema": { "$ref": "#/entities/BackupRecord" },
       "description": "Store-specific backup records."
+    },
+    "/revenueStores/{storeId}": {
+      "schema": { "$ref": "#/entities/RevenueStore" },
+      "description": "Master-only Faturamento store catalog."
+    },
+    "/revenueEntries/{entryId}": {
+      "schema": { "$ref": "#/entities/RevenueEntry" },
+      "description": "Master-only monthly Faturamento entries by store and channel."
     }
   }
 }
