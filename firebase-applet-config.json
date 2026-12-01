@@ -1,12 +1,12 @@
 {
-  "projectId": "controle-de-insumos-ffa4f",
-  "appId": "1:758821392771:web:057a5ae734d8ecaf3026b6",
-  "apiKey": "AIzaSyCfNWy-sOVSZAsJL_k3TlQtaLsM4sKIsdU",
-  "authDomain": "controle-de-insumos-ffa4f.firebaseapp.com",
-  "firestoreDatabaseId": "ai-studio-custobase-4f25a748-d09c-413d-ae76-672d2431917b",
-  "storageBucket": "controle-de-insumos-ffa4f.firebasestorage.app",
-  "messagingSenderId": "758821392771",
-  "measurementId": "",
-  "oAuthClientId": "758821392771-7703s96plo65qgm5pmnfsmcfavg89pqs.apps.googleusercontent.com",
+  "projectId": "executivo-crepelocks",
+  "appId": "1:804338116016:web:64abc61cb76e1d1fbda275",
+  "apiKey": "AIzaSyB-GPP_epuCIej7V7Ipc88T88PVcU3jmnE",
+  "authDomain": "executivo-crepelocks.firebaseapp.com",
+  "firestoreDatabaseId": "(default)",
+  "storageBucket": "executivo-crepelocks.firebasestorage.app",
+  "messagingSenderId": "804338116016",
+  "measurementId": "G-HBN0V0XJT3",
+  "oAuthClientId": "",
   "recaptchaSiteKey": ""
 }
