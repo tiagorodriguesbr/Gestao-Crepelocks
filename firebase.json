@@ -1,5 +1,6 @@
 {
   "hosting": {
+    "site": "crepelocks-gestao",
     "public": "dist",
     "ignore": [
       "firebase.json",
@@ -34,7 +35,7 @@
     ]
   },
   "firestore": {
-    "database": "ai-studio-custobase-4f25a748-d09c-413d-ae76-672d2431917b",
+    "database": "(default)",
     "rules": "firestore.rules"
   }
 }

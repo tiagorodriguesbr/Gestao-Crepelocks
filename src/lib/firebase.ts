@@ -42,6 +42,9 @@ export function getProvisioningAuth(): Auth {
   return getAuth(secApp);
 }
 
+const firestoreDatabaseId =
+  (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId || '(default)';
+
 let firestoreInstance: Firestore;
 try {
   firestoreInstance = initializeFirestore(
@@ -51,10 +54,10 @@ try {
         tabManager: persistentMultipleTabManager(),
       }),
     },
-    firebaseConfig.firestoreDatabaseId,
+    firestoreDatabaseId,
   );
 } catch {
-  firestoreInstance = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+  firestoreInstance = getFirestore(app, firestoreDatabaseId);
 }
 
 export const db: Firestore = firestoreInstance;
